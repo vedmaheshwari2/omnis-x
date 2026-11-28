@@ -3,15 +3,28 @@ from __future__ import annotations
 
 import os
 import secrets
+import tempfile
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = Path(os.getenv("OMNIS_DATA_DIR", str(BASE_DIR / "data")))
+_ON_VERCEL = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+_DEFAULT_DATA_DIR = Path(tempfile.gettempdir()) / "omnis-data" if _ON_VERCEL else BASE_DIR / "data"
+DATA_DIR = Path(os.getenv("OMNIS_DATA_DIR", str(_DEFAULT_DATA_DIR)))
 EVIDENCE_DIR = DATA_DIR / "evidence"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
 
-DATABASE_URL = os.getenv("OMNIS_DATABASE_URL", f"sqlite:///{DATA_DIR / 'omnis.db'}")
+
+def _database_url() -> str:
+    url = os.getenv("OMNIS_DATABASE_URL") or os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL")
+    if url:
+        if url.startswith("postgres://"):
+            return "postgresql://" + url[len("postgres://"):]
+        return url
+    return f"sqlite:///{DATA_DIR / 'omnis.db'}"
+
+
+DATABASE_URL = _database_url()
 
 MAX_UPLOAD_BYTES = int(os.getenv("OMNIS_MAX_UPLOAD_MB", "10")) * 1024 * 1024
 MAX_FILES_PER_INCIDENT = int(os.getenv("OMNIS_MAX_FILES", "8"))
@@ -27,7 +40,7 @@ LLM_TIMEOUT_S = float(os.getenv("OMNIS_LLM_TIMEOUT", "20"))
 DEMO_ACCOUNTS = os.getenv("OMNIS_DEMO_ACCOUNTS", "1") != "0"
 DEMO_PASSWORD = "Omnis@123"
 SESSION_HOURS = float(os.getenv("OMNIS_SESSION_HOURS", "8"))
-COOKIE_SECURE = os.getenv("OMNIS_COOKIE_SECURE", "0") == "1"  # set to 1 behind HTTPS
+COOKIE_SECURE = os.getenv("OMNIS_COOKIE_SECURE", "1" if _ON_VERCEL else "0") == "1"  # set to 1 behind HTTPS
 SESSION_COOKIE = "omnis_session"
 ACCESS_GRANT_HOURS = int(os.getenv("OMNIS_ACCESS_GRANT_HOURS", "72"))
 AUTH_TOKEN = ""  # legacy shared token removed: per-user sessions replace it

@@ -194,16 +194,25 @@ class RegisterBody(BaseModel):
     display_name: str = Field(..., min_length=2, max_length=128)
 
 
-@router.post("/auth/register")
-def register_citizen(body: RegisterBody, request: Request, response: Response, db: Session = Depends(get_db)) -> dict[str, Any]:
+def _validate_registration(db: Session, body: RegisterBody, conflict_detail: str) -> tuple[str, str]:
+    """Validate and normalize registration fields, raising HTTPException on invalid or duplicate input."""
     email = body.email.strip().lower()
+    display_name = body.display_name.strip()
+    if len(display_name) < 2:
+        raise HTTPException(400, "Display name must be at least 2 characters.")
     if not EMAIL_RE.match(email):
         raise HTTPException(400, "Enter a valid email address.")
     if (p := A.password_problems(body.password)):
         raise HTTPException(400, p)
     if db.scalar(select(M.User).where(M.User.email == email)):
-        raise HTTPException(409, "An account with this email already exists. Sign in instead.")
-    u = M.User(id=f"USR-{secrets.token_hex(5)}", handle=f"citizen-{secrets.token_hex(3)}", display_name=body.display_name.strip(), email=email, role="citizen",
+        raise HTTPException(409, conflict_detail)
+    return email, display_name
+
+
+@router.post("/auth/register")
+def register_citizen(body: RegisterBody, request: Request, response: Response, db: Session = Depends(get_db)) -> dict[str, Any]:
+    email, display_name = _validate_registration(db, body, "An account with this email already exists. Sign in instead.")
+    u = M.User(id=f"USR-{secrets.token_hex(5)}", handle=f"citizen-{secrets.token_hex(3)}", display_name=display_name, email=email, role="citizen",
                status="active", password_hash=A.hash_password(body.password), created_at=A.utcnow())
     db.add(u)
     A.audit(db, "citizen_registered", u.id, {"method": "password"}, actor=u.handle)
@@ -220,17 +229,11 @@ class OfficialRegister(RegisterBody):
 
 @router.post("/auth/register-official")
 def register_official(body: OfficialRegister, db: Session = Depends(get_db)) -> dict[str, Any]:
-    email = body.email.strip().lower()
-    if not EMAIL_RE.match(email):
-        raise HTTPException(400, "Enter a valid email address.")
-    if (p := A.password_problems(body.password)):
-        raise HTTPException(400, p)
-    if db.scalar(select(M.User).where(M.User.email == email)):
-        raise HTTPException(409, "An account with this email already exists.")
+    email, display_name = _validate_registration(db, body, "An account with this email already exists.")
     handle = re.sub(r"[^a-z0-9.]", "", email.split("@")[0])[:40] or "official"
     if db.scalar(select(M.User).where(M.User.handle == handle)):
         handle = f"{handle}.{secrets.token_hex(2)}"
-    u = M.User(id=f"USR-{secrets.token_hex(5)}", handle=handle, display_name=body.display_name.strip(), email=email, role=body.requested_role, status="pending",
+    u = M.User(id=f"USR-{secrets.token_hex(5)}", handle=handle, display_name=display_name, email=email, role=body.requested_role, status="pending",
                password_hash=A.hash_password(body.password), created_at=A.utcnow(),
                requested_note=f"Organisation: {body.organisation} · ID: {body.badge_or_employee_id} · {body.note}".strip())
     db.add(u)

@@ -11,7 +11,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from .. import config
 from ..auth import current_actor, current_ip, session_for, utcnow
-from ..db import SessionLocal
+from ..db import SessionLocal, ensure_db
 
 CLIENT_HEADER = "X-OMNIS-Client"
 LIMITS = {  # bucket: (requests, seconds)
@@ -71,6 +71,7 @@ class SecurityMiddleware(BaseHTTPMiddleware):
             if not token and authz.lower().startswith("bearer "):
                 token = authz[7:].strip()
             if token:
+                ensure_db()
                 db = SessionLocal()
                 try:
                     found = session_for(db, token)

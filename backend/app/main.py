@@ -20,12 +20,12 @@ from .api.citizen_routes import router as citizen_router
 from .api.ops_routes import router as ops_router
 from .api.routes import router
 from .api.security import SecurityMiddleware
-from .db import init_db
+from .db import ensure_db
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    init_db()
+    ensure_db()
     yield
 
 

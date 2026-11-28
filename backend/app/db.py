@@ -1,6 +1,7 @@
 """Database setup. SQLite for the prototype; any SQLAlchemy URL (e.g. PostgreSQL) works via OMNIS_DATABASE_URL."""
 from __future__ import annotations
 
+import threading
 from typing import Iterator
 
 from sqlalchemy import create_engine, event, text
@@ -14,6 +15,7 @@ _is_sqlite = config.DATABASE_URL.startswith("sqlite")
 engine = create_engine(
     config.DATABASE_URL,
     connect_args={"check_same_thread": False} if _is_sqlite else {},
+    pool_pre_ping=not _is_sqlite,
     future=True,
 )
 
@@ -23,16 +25,32 @@ if _is_sqlite:
         cur = dbapi_conn.cursor()
         cur.execute("PRAGMA foreign_keys=ON")
         cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA busy_timeout=5000")
         cur.close()
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
+_init_lock = threading.Lock()
+_db_initialized = False
 
 
 class Base(DeclarativeBase):
     pass
 
 
+def ensure_db() -> None:
+    """Idempotently initialize the database once per process (safe for serverless cold starts)."""
+    global _db_initialized
+    if _db_initialized:
+        return
+    with _init_lock:
+        if _db_initialized:
+            return
+        init_db()
+        _db_initialized = True
+
+
 def get_db() -> Iterator[Session]:
+    ensure_db()
     db = SessionLocal()
     try:
         yield db
@@ -74,6 +92,7 @@ def _migrate_add_columns() -> list[str]:
 def init_db() -> None:
     """Schema initialisation with a version marker and an idempotent add-column migration.
     For PostgreSQL deployments use Alembic (see docs/ARCHITECTURE.md); the models are portable."""
+    global _db_initialized
     from . import models  # noqa: F401  (register models)
 
     Base.metadata.create_all(bind=engine)
@@ -87,10 +106,13 @@ def init_db() -> None:
             conn.execute(text("UPDATE schema_meta SET value=:v WHERE key='schema_version'"), {"v": str(SCHEMA_VERSION)})
     from .seed import seed_accounts
     seed_accounts()
+    _db_initialized = True
 
 
 def reset_db() -> None:
+    global _db_initialized
     from . import models  # noqa: F401
 
+    _db_initialized = False
     Base.metadata.drop_all(bind=engine)
     init_db()
