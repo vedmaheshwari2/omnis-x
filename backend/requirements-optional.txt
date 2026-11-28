@@ -1,0 +1,5 @@
+# Optional — OMNIS X runs without these and reports the feature as unavailable
+opencv-python-headless>=4.8   # QR-code decoding
+numpy>=1.26                    # used by OpenCV
+pytesseract>=0.3.10            # OCR bridge (also needs the Tesseract program installed)
+pypdfium2>=4.0                 # OCR of scanned PDFs

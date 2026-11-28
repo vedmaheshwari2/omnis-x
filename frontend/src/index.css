@@ -1,0 +1,43 @@
+@import '@fontsource/ibm-plex-sans/400.css';
+@import '@fontsource/ibm-plex-sans/500.css';
+@import '@fontsource/ibm-plex-sans/600.css';
+@import '@fontsource/ibm-plex-mono/400.css';
+@import '@fontsource/ibm-plex-mono/500.css';
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ---- Design tokens (RGB triplets) ---- */
+:root {
+  --bg: 244 246 249; --surface: 236 240 245; --panel: 255 255 255; --raised: 247 249 252;
+  --line: 222 228 236; --linestrong: 200 209 221;
+  --ink: 17 24 36; --muted: 82 96 117; --faint: 128 141 160;
+  --cyan: 8 145 178; --violet: 109 92 230; --amber: 202 133 18; --danger: 214 60 66; --ok: 22 150 100; --info: 59 110 220;
+}
+.dark {
+  --bg: 6 8 12; --surface: 9 13 20; --panel: 12 18 29; --raised: 16 24 38;
+  --line: 28 39 56; --linestrong: 40 54 76;
+  --ink: 226 233 243; --muted: 138 153 176; --faint: 92 106 128;
+  --cyan: 47 211 230; --violet: 139 124 246; --amber: 245 181 68; --danger: 240 93 94; --ok: 60 203 140; --info: 91 141 239;
+}
+
+html, body, #root { height: 100%; }
+body { @apply bg-bg text-ink font-sans antialiased; font-size: 13.5px; }
+::selection { background: rgb(var(--cyan) / 0.3); }
+* { scrollbar-width: thin; scrollbar-color: rgb(var(--linestrong)) transparent; }
+.dark body { background-image: radial-gradient(1200px 600px at 70% -10%, rgb(var(--cyan) / 0.05), transparent 60%), radial-gradient(800px 500px at -10% 110%, rgb(var(--violet) / 0.05), transparent 60%); }
+
+@layer components {
+  .panel { @apply bg-panel/90 border border-line rounded-md shadow-panel; }
+  .panel-raised { @apply bg-raised border border-line rounded-md; }
+  .label { @apply text-2xs uppercase tracking-[0.14em] text-faint font-medium; }
+  .mono { @apply font-mono text-[12px]; }
+  .input { @apply w-full bg-surface border border-line rounded px-3 py-2 text-ink placeholder:text-faint outline-none focus:border-cyan/60 focus:ring-1 focus:ring-cyan/30 transition; }
+  .link { @apply text-cyan hover:underline underline-offset-2 cursor-pointer; }
+  .divider { @apply border-t border-line; }
+  .grid-bg { background-image: linear-gradient(rgb(var(--line) / 0.35) 1px, transparent 1px), linear-gradient(90deg, rgb(var(--line) / 0.35) 1px, transparent 1px); background-size: 28px 28px; }
+}
+
+@keyframes pulse-soft { 0%, 100% { opacity: 1 } 50% { opacity: .45 } }
+.pulse-soft { animation: pulse-soft 2.4s ease-in-out infinite; }
+@media print { .no-print { display: none !important; } }

@@ -1,0 +1,73 @@
+"""Runtime configuration. All secrets come from environment variables — never hardcode them."""
+from __future__ import annotations
+
+import os
+import secrets
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = Path(os.getenv("OMNIS_DATA_DIR", str(BASE_DIR / "data")))
+EVIDENCE_DIR = DATA_DIR / "evidence"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+
+DATABASE_URL = os.getenv("OMNIS_DATABASE_URL", f"sqlite:///{DATA_DIR / 'omnis.db'}")
+
+MAX_UPLOAD_BYTES = int(os.getenv("OMNIS_MAX_UPLOAD_MB", "10")) * 1024 * 1024
+MAX_FILES_PER_INCIDENT = int(os.getenv("OMNIS_MAX_FILES", "8"))
+MAX_TEXT_CHARS = 50_000
+
+# Optional LLM provider. "none" keeps OMNIS fully deterministic.
+LLM_PROVIDER = os.getenv("OMNIS_LLM_PROVIDER", "none").lower()  # none | anthropic | openai
+LLM_API_KEY = os.getenv("OMNIS_LLM_API_KEY", "")
+LLM_MODEL = os.getenv("OMNIS_LLM_MODEL", "")
+LLM_TIMEOUT_S = float(os.getenv("OMNIS_LLM_TIMEOUT", "20"))
+
+# Accounts. Demo accounts (one per role, password Omnis@123, no 2FA) are seeded unless OMNIS_DEMO_ACCOUNTS=0.
+DEMO_ACCOUNTS = os.getenv("OMNIS_DEMO_ACCOUNTS", "1") != "0"
+DEMO_PASSWORD = "Omnis@123"
+SESSION_HOURS = float(os.getenv("OMNIS_SESSION_HOURS", "8"))
+COOKIE_SECURE = os.getenv("OMNIS_COOKIE_SECURE", "0") == "1"  # set to 1 behind HTTPS
+SESSION_COOKIE = "omnis_session"
+ACCESS_GRANT_HOURS = int(os.getenv("OMNIS_ACCESS_GRANT_HOURS", "72"))
+AUTH_TOKEN = ""  # legacy shared token removed: per-user sessions replace it
+
+# Optional sentence-embedding model (requires `sentence-transformers`). Falls back to TF-IDF.
+EMBEDDINGS_MODEL = os.getenv("OMNIS_EMBEDDINGS_MODEL", "")
+
+FRONTEND_DIST = Path(os.getenv("OMNIS_FRONTEND_DIST", str(BASE_DIR.parent / "frontend" / "dist")))
+
+CORS_ORIGINS = [o for o in os.getenv("OMNIS_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if o]
+
+
+def _privacy_salt() -> str:
+    """Per-installation salt used to hash phone numbers / personal identifiers so they can be
+    correlated without being stored in clear text."""
+    env = os.getenv("OMNIS_PRIVACY_SALT")
+    if env:
+        return env
+    path = DATA_DIR / ".privacy_salt"
+    if path.exists():
+        return path.read_text().strip()
+    salt = secrets.token_hex(16)
+    path.write_text(salt)
+    return salt
+
+
+PRIVACY_SALT = _privacy_salt()
+
+
+def _signing_key() -> bytes:
+    """HMAC key used to sign prosecution packages (OMNIS_SIGNING_KEY or a per-installation key)."""
+    env = os.getenv("OMNIS_SIGNING_KEY")
+    if env:
+        return env.encode()
+    path = DATA_DIR / ".signing_key"
+    if not path.exists():
+        path.write_text(secrets.token_hex(32))
+    return path.read_text().strip().encode()
+
+
+SIGNING_KEY = _signing_key()
+APP_VERSION = "1.0.0"
+DNA_SCHEMA_VERSION = "1.0"
