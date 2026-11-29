@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useState, type React
 import { api } from './api'
 
 type Toast = { id: number; text: string; tone: 'info' | 'ok' | 'warn' | 'error' }
-export type Me = { id: string; display_name: string; email: string; role: string; team: string | null; org: string | null; is_official: boolean; is_demo: boolean; mfa_enabled: boolean }
+export type Me = { id: string; display_name: string; email: string; role: string; team: string | null; org: string | null; is_official: boolean; is_demo: boolean; mfa_enabled: boolean; pending_approvals?: number }
 type Ctx = {
   me: Me | null
   meLoaded: boolean

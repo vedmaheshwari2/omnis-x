@@ -22,11 +22,17 @@ SYSTEM = (
 
 
 def status() -> dict[str, Any]:
-    configured = config.LLM_PROVIDER in ("anthropic", "openai") and bool(config.LLM_API_KEY)
+    configured = config.LLM_PROVIDER in ("anthropic", "openai", "vercel") and bool(config.LLM_API_KEY)
+    default_model = (
+        "claude-sonnet-4-5" if config.LLM_PROVIDER == "anthropic"
+        else "openai/gpt-4o-mini" if config.LLM_PROVIDER == "vercel"
+        else "gpt-4o-mini" if config.LLM_PROVIDER == "openai"
+        else ""
+    )
     return {
         "provider": config.LLM_PROVIDER if configured else "none",
         "configured": configured,
-        "model": config.LLM_MODEL or ("claude-sonnet-4-5" if config.LLM_PROVIDER == "anthropic" else "gpt-4o-mini" if config.LLM_PROVIDER == "openai" else ""),
+        "model": config.LLM_MODEL or default_model,
         "mode": "llm-assisted" if configured else "deterministic",
         "note": ("AI interpretation enabled. Deterministic engines still produce every indicator, relationship and score."
                  if configured else "No AI provider configured (set OMNIS_LLM_PROVIDER and OMNIS_LLM_API_KEY). All analysis runs on deterministic local engines; AI-written interpretations and free-form answers are unavailable."),
@@ -46,7 +52,8 @@ def _call(prompt: str) -> str | None:
                            json={"model": st["model"], "max_tokens": 900, "system": SYSTEM, "messages": [{"role": "user", "content": prompt}]})
             r.raise_for_status()
             return "".join(b.get("text", "") for b in r.json().get("content", []))
-        r = httpx.post("https://api.openai.com/v1/chat/completions", timeout=config.LLM_TIMEOUT_S,
+        endpoint = "https://ai-gateway.vercel.sh/v1/chat/completions" if config.LLM_PROVIDER == "vercel" else "https://api.openai.com/v1/chat/completions"
+        r = httpx.post(endpoint, timeout=config.LLM_TIMEOUT_S,
                        headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
                        json={"model": st["model"], "response_format": {"type": "json_object"},
                              "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]})

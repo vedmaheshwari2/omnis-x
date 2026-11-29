@@ -297,9 +297,11 @@ def remove(db: Session) -> dict:
             db.delete(r)
     db.flush()
     from .. import config
+    from . import cloud_memory
     import shutil
     for iid in sample_incs:
         shutil.rmtree(config.EVIDENCE_DIR / iid, ignore_errors=True)
+        cloud_memory.delete_evidence_prefix(iid)
     M.set_setting(db, "nexus_suppressed", {k: v for k, v in (M.get_setting(db, "nexus_suppressed") or {}).items() if not any(i in k for i in sample_incs)})
     # reset sequential ids only for tables that are now empty (never for organisations/teams/users)
     for prefix, model in (("INC", M.Incident), ("EV", M.Evidence), ("REL", M.Relationship), ("HYP", M.Hypothesis), ("CON", M.Contradiction),

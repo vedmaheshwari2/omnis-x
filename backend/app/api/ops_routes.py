@@ -19,9 +19,10 @@ from sqlalchemy.orm import Session
 from .. import auth as A, config, models as M
 from ..access import Ctx, check_read_inc, check_read_inv, check_write_inc, require_official, require_roles
 from ..db import get_db
+from ..engine import url_intel
 from ..engine.common import sha256_bytes
 from ..engine.sentinel import defang
-from ..services import pipeline, reports
+from ..services import cloud_memory, pipeline, reports
 
 router = APIRouter(prefix="/api")
 INVESTIGATORS = require_roles("investigator", "supervisor")
@@ -49,8 +50,7 @@ def prosecution_package(inv_id: str, ctx: Ctx = Depends(INVESTIGATORS), db: Sess
         for e in i.evidence:
             note = ""
             if e.stored_path:
-                p = (config.EVIDENCE_DIR / e.stored_path)
-                data = p.read_bytes() if p.exists() else b""
+                data = cloud_memory.load_evidence(e.stored_path) or b""
                 ext = ".png" if e.mime == "image/png" else (".pdf" if e.mime == "application/pdf" else ".eml" if e.kind == "email" else ".bin")
                 path = f"evidence/{i.id}/{e.id}{ext}"
                 note = "Image re-encoded at intake to strip metadata; original upload hash recorded separately." if e.mime == "image/png" else "Original file as uploaded."
@@ -226,6 +226,28 @@ def rdap_lookup(body: RdapBody, ctx: Ctx = Depends(INVESTIGATORS), db: Session =
     A.audit(db, "rdap_lookup", domain, {"incident": inc.id})
     db.commit()
     return {"evidence_id": ev.id, **info}
+
+
+class UrlRepBody(BaseModel):
+    incident_id: str
+    url: str = Field(..., max_length=2000)
+
+
+@router.post("/url-reputation")
+def url_reputation_lookup(body: UrlRepBody, ctx: Ctx = Depends(INVESTIGATORS), db: Session = Depends(get_db)) -> dict[str, Any]:
+    inc = check_write_inc(db, ctx, body.incident_id)
+    if not url_intel.status()["available"]:
+        raise HTTPException(503, "No URL reputation provider configured (set OMNIS_SAFE_BROWSING_API_KEY or OMNIS_VIRUSTOTAL_API_KEY).")
+    raw_url = body.url.strip().replace("hxxps://", "https://").replace("hxxp://", "http://").replace("[.]", ".")
+    if not (raw_url.startswith("http://") or raw_url.startswith("https://")):
+        raw_url = "https://" + raw_url
+    try:
+        res = url_intel.check_url(raw_url)
+    except Exception as exc:
+        raise HTTPException(503, f"URL reputation lookup unavailable ({type(exc).__name__}).")
+    A.audit(db, "url_reputation_lookup", inc.id, {"provider": res["provider"], "verdict": res["verdict"]})
+    db.commit()
+    return res
 
 
 # ------------------------------------------------------------------ STIX 2.1 export

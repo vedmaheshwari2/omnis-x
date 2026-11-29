@@ -147,26 +147,48 @@ def _ocr(img: Image.Image) -> dict[str, Any]:
         return {"available": False, "text": "", "note": f"OCR unavailable: {type(exc).__name__}"}
 
 
+def qr_status() -> dict[str, Any]:
+    try:
+        import zxingcpp  # noqa: F401
+        return {"available": True, "engine": "zxing-cpp"}
+    except Exception:
+        pass
+    try:
+        import cv2  # noqa: F401
+        return {"available": True, "engine": "opencv"}
+    except Exception:
+        return {"available": False, "note": "Neither zxing-cpp nor OpenCV is installed; QR codes cannot be decoded."}
+
+
 def _qr(img: Image.Image) -> list[str]:
+    out: list[str] = []
+    try:
+        import zxingcpp
+        for res in zxingcpp.read_barcodes(img):
+            if getattr(res, "text", None):
+                out.append(res.text)
+        if out:
+            return list(dict.fromkeys(out))
+    except Exception:
+        pass
     try:
         import cv2
         import numpy as np
     except Exception:  # pragma: no cover
-        return []
+        return out
     arr = np.array(img.convert("RGB"))[:, :, ::-1]
     det = cv2.QRCodeDetector()
-    out: list[str] = []
     try:
         ok, decoded, _, _ = det.detectAndDecodeMulti(arr)
         if ok:
-            out = [d for d in decoded if d]
+            out.extend(d for d in decoded if d)
         if not out:
             val, _, _ = det.detectAndDecode(arr)
             if val:
-                out = [val]
+                out.append(val)
     except Exception:
         pass
-    return out
+    return list(dict.fromkeys(out))
 
 
 def process_image(data: bytes) -> dict[str, Any]:

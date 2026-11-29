@@ -32,10 +32,22 @@ MAX_FILES_PER_INCIDENT = int(os.getenv("OMNIS_MAX_FILES", "8"))
 MAX_TEXT_CHARS = 50_000
 
 # Optional LLM provider. "none" keeps OMNIS fully deterministic.
-LLM_PROVIDER = os.getenv("OMNIS_LLM_PROVIDER", "none").lower()  # none | anthropic | openai
-LLM_API_KEY = os.getenv("OMNIS_LLM_API_KEY", "")
+LLM_PROVIDER = os.getenv("OMNIS_LLM_PROVIDER", "none").lower()  # none | anthropic | openai | vercel
+LLM_API_KEY = os.getenv("OMNIS_LLM_API_KEY") or (os.getenv("AI_GATEWAY_API_KEY", "") if LLM_PROVIDER == "vercel" else "")
 LLM_MODEL = os.getenv("OMNIS_LLM_MODEL", "")
 LLM_TIMEOUT_S = float(os.getenv("OMNIS_LLM_TIMEOUT", "20"))
+
+# Optional email delivery (Resend or SMTP). Unconfigured keeps local/log-only mode.
+RESEND_API_KEY = os.getenv("OMNIS_RESEND_API_KEY", "")
+SMTP_HOST = os.getenv("OMNIS_SMTP_HOST", "")
+SMTP_PORT = int(os.getenv("OMNIS_SMTP_PORT", "587"))
+SMTP_USER = os.getenv("OMNIS_SMTP_USER", "")
+SMTP_PASS = os.getenv("OMNIS_SMTP_PASS", "")
+EMAIL_FROM = os.getenv("OMNIS_EMAIL_FROM", "OMNIS X <onboarding@resend.dev>")
+
+# Optional URL reputation (VirusTotal or Google Safe Browsing). OMNIS never visits submitted URLs directly.
+VIRUSTOTAL_API_KEY = os.getenv("OMNIS_VIRUSTOTAL_API_KEY", "")
+SAFE_BROWSING_API_KEY = os.getenv("OMNIS_SAFE_BROWSING_API_KEY", "")
 
 # Accounts. Demo accounts (one per role, password Omnis@123, no 2FA) are seeded unless OMNIS_DEMO_ACCOUNTS=0.
 DEMO_ACCOUNTS = os.getenv("OMNIS_DEMO_ACCOUNTS", "1") != "0"

@@ -19,7 +19,7 @@ from ..clock import now
 from ..db import get_db, reset_db
 from ..engine import coincidence, dna as dnamod, doppelganger, impact, indicators as indmod, lingua, llm, mutation, nexus, privacy, sentinel, veritas
 from ..engine.similarity import TextIndex, dna_similarity
-from ..services import analytics, assistant, chronos, community, graph, intake, pipeline, reports, sample
+from ..services import analytics, assistant, chronos, cloud_memory, community, graph, intake, pipeline, reports, sample
 from .. import auth as A
 from ..access import (VERIFY_ROLES, WRITE_ROLES, Ctx, check_read_inc, check_read_inv, check_write_inc, check_write_inv, get_ctx, redact,
                       require_official, require_roles, require_user, restricted_info)
@@ -49,18 +49,17 @@ def _get(db: Session, model: Any, key: str) -> Any:
 # ------------------------------------------------------------------ system
 @router.get("/system/status")
 def system_status(db: Session = Depends(get_db), ctx: Ctx = Depends(get_ctx)) -> dict[str, Any]:
-    from ..engine import spectra
+    from ..engine import spectra, url_intel
+    from ..services import mailer
     ocr = spectra.tesseract_status()
-    try:
-        import cv2  # noqa: F401
-        qr = {"available": True}
-    except Exception:
-        qr = {"available": False, "note": "OpenCV not installed; QR codes cannot be decoded."}
+    qr = spectra.qr_status()
     return {
         "version": config.APP_VERSION, "time": now().isoformat(), "database": "sqlite" if config.DATABASE_URL.startswith("sqlite") else "sql",
+        "cloud_memory": {"enabled": cloud_memory.enabled(), "provider": "vercel_blob" if cloud_memory.enabled() else "local"},
+        "email": mailer.status(),
         "auth": "demo" if config.DEMO_ACCOUNTS else "accounts", "ai": llm.status(), "ocr": ocr, "qr": qr, "role": ctx.role,
         "embeddings": {"mode": "sentence-embeddings" if config.EMBEDDINGS_MODEL else "tf-idf", "note": "Semantic similarity uses TF-IDF with generic-phrase down-weighting unless an embedding model is configured."},
-        "url_reputation": {"available": False, "note": "No external reputation source configured. OMNIS never visits submitted URLs."},
+        "url_reputation": url_intel.status(),
         "counts": {"incidents": len(ctx.inc_ids), "investigations": len(ctx.inv_ids),
                    "relationships": sum(1 for r in db.scalars(select(M.Relationship)) if r.source_id in ctx.inc_ids and r.target_id in ctx.inc_ids),
                    "synthetic_incidents": sum(1 for i in db.scalars(select(M.Incident).where(M.Incident.is_synthetic.is_(True))) if i.id in ctx.inc_ids)},
@@ -221,6 +220,7 @@ def data_delete_all(body: ConfirmBody, db: Session = Depends(get_db), ctx: Ctx =
     reset_db()
     shutil.rmtree(config.EVIDENCE_DIR, ignore_errors=True)
     config.EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+    cloud_memory.clear_all_evidence()
     return {"ok": True}
 
 
@@ -461,6 +461,7 @@ def delete_incident(inc_id: str, confirm: str = "", db: Session = Depends(get_db
     A.audit(db, "incident_deleted", inc_id, {})
     db.flush()
     shutil.rmtree(config.EVIDENCE_DIR / inc_id, ignore_errors=True)
+    cloud_memory.delete_evidence_prefix(inc_id)
     pipeline.reevaluate(db, reason=f"Incident {inc_id} deleted")
     if inv:
         pipeline.recompute_investigation(db, inv)
@@ -609,9 +610,11 @@ def evidence_file(ev_id: str, db: Session = Depends(get_db), ctx: Ctx = OFFICIAL
     if not e.stored_path:
         raise HTTPException(404, "No stored file for this evidence item.")
     path = (config.EVIDENCE_DIR / e.stored_path).resolve()
-    if config.EVIDENCE_DIR.resolve() not in path.parents or not path.exists():  # path-traversal guard
+    if config.EVIDENCE_DIR.resolve() not in path.parents:  # path-traversal guard
         raise HTTPException(404, "File not found.")
-    data = path.read_bytes()
+    data = cloud_memory.load_evidence(e.stored_path)
+    if data is None:
+        raise HTTPException(404, "File not found.")
     from ..engine.common import sha256_bytes
     actual = sha256_bytes(data)
     if not e.stored_sha256:

@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from .. import auth as A, config, models as M
 from ..access import Ctx, check_read_inv, require_official, require_roles
 from ..db import get_db
-from ..services import cloud_memory, pipeline
+from ..services import cloud_memory, mailer, pipeline
 
 router = APIRouter(prefix="/api")
 admin_only = require_roles("admin")
@@ -79,6 +79,7 @@ class UserPatch(BaseModel):
     team_id: Optional[str] = None
     org_id: Optional[str] = None
     clear_team: bool = False
+    reason: Optional[str] = Field(None, max_length=500)
 
 
 @router.patch("/admin/users/{uid}")
@@ -94,11 +95,16 @@ def patch_user(uid: str, body: UserPatch, ctx: Ctx = Depends(admin_only), db: Se
     if body.role == "admin":
         raise HTTPException(403, "Administrator is the highest role and cannot be assigned here.")
     changes = body.model_dump(exclude_none=True)
+    prev_status = u.status
     if body.status:
         u.status = body.status
         if body.status in ("suspended", "rejected"):
             for s in db.scalars(select(M.Session).where(M.Session.user_id == u.id, M.Session.revoked.is_(False))):
                 s.revoked = True
+        if body.status == "rejected" and body.reason:
+            clean_reason = body.reason.strip()
+            if clean_reason:
+                u.requested_note = f"{u.requested_note} · Rejected: {clean_reason}".strip(" ·")
         if body.status == "active":
             u.locked_until = None
             u.failed_logins = 0
@@ -122,7 +128,45 @@ def patch_user(uid: str, body: UserPatch, ctx: Ctx = Depends(admin_only), db: Se
     A.audit(db, "user_rejected" if body.status == "rejected" else "user_updated", u.id, changes)
     db.commit()
     cloud_memory.save_user(u)
+    if prev_status != u.status:
+        if u.status == "active":
+            mailer.send_email(
+                u.email,
+                "OMNIS X: Your investigator account was approved",
+                "Your OMNIS X investigator account has been approved. Sign in at /login/official to set up two-factor authentication.",
+            )
+        elif u.status == "rejected":
+            why = f"\nReason: {body.reason.strip()}" if body.reason and body.reason.strip() else ""
+            mailer.send_email(
+                u.email,
+                "OMNIS X: Investigator account request rejected",
+                f"Your OMNIS X investigator account request was not approved.{why}",
+            )
     return A.user_public(u, db)
+
+
+@router.delete("/admin/users/{uid}")
+def delete_user(uid: str, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
+    cloud_memory.sync_state(db)
+    u = db.get(M.User, uid)
+    if u is None:
+        raise HTTPException(404, "User not found")
+    if _is_protected_admin(u):
+        raise HTTPException(403, "Administrator is the highest role and cannot be deleted.")
+    if config.PRIMARY_ADMIN_EMAIL and ctx.user.email.lower() != config.PRIMARY_ADMIN_EMAIL:
+        raise HTTPException(403, "Only the primary administrator can remove user records.")
+    if u.status == "active":
+        raise HTTPException(400, "Reject or suspend an active account before deleting it.")
+    for s in db.scalars(select(M.Session).where(M.Session.user_id == u.id)):
+        db.delete(s)
+    for n in db.scalars(select(M.Notification).where(M.Notification.title == "Official account awaiting approval")):
+        if f"({u.email.lower()})" in n.body.lower():
+            db.delete(n)
+    db.delete(u)
+    A.audit(db, "user_deleted", uid, {"email": u.email})
+    db.commit()
+    cloud_memory.delete_user(uid)
+    return {"deleted": uid}
 
 
 @router.post("/admin/users/{uid}/reset-mfa")

@@ -90,7 +90,8 @@ function Sidebar({ collapsed, setCollapsed }: { collapsed: boolean; setCollapsed
                 {({ isActive }) => (<>
                   {isActive && <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded bg-cyan" />}
                   <it.icon size={16} className={isActive ? 'text-cyan' : ''} />
-                  {!collapsed && <span className="truncate">{it.label}</span>}
+                  {!collapsed && <span className="truncate flex-1">{it.label}</span>}
+                  {!collapsed && it.to === '/admin' && (me?.pending_approvals ?? 0) > 0 && <Badge tone="amber">{me!.pending_approvals}</Badge>}
                 </>)}
               </NavLink>
             ))}

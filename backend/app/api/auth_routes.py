@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from .. import auth as A, config, models as M
 from ..access import Ctx, get_ctx, require_official, require_user
 from ..db import get_db
-from ..services import cloud_memory, pipeline
+from ..services import cloud_memory, mailer, pipeline
 
 router = APIRouter(prefix="/api")
 log = logging.getLogger("omnis.auth")
@@ -164,8 +164,16 @@ def otp_request(body: OtpRequest, db: Session = Depends(get_db)) -> dict[str, An
     db.commit()
     log.warning("OMNIS X one-time sign-in code for %s: %s (valid 10 minutes)", email, code)
     print(f"[OMNIS X] One-time sign-in code for {email}: {code}", flush=True)
-    return {"sent": True, "demo_code": code if config.DEMO_ACCOUNTS else None,
-            "note": "No email service is configured: the code is printed in the server log." + (" Demo mode shows it here." if config.DEMO_ACCOUNTS else "")}
+    emailed = mailer.send_email(
+        email,
+        "Your OMNIS X sign-in code",
+        f"Your OMNIS X one-time sign-in code is: {code}\n\nThis code expires in 10 minutes.",
+    )
+    note = (
+        "A one-time code was sent to your email." if emailed
+        else "No email service is configured: the code is printed in the server log." + (" Demo mode shows it here." if config.DEMO_ACCOUNTS else "")
+    )
+    return {"sent": True, "email_sent": emailed, "demo_code": code if config.DEMO_ACCOUNTS else None, "note": note}
 
 
 class OtpVerify(BaseModel):
@@ -258,6 +266,11 @@ def register_official(body: OfficialRegister, db: Session = Depends(get_db)) -> 
         admin_query = admin_query.where(M.User.email == config.PRIMARY_ADMIN_EMAIL)
     for admin in db.scalars(admin_query):
         pipeline.notify(db, "Official account awaiting approval", f"{display_name} ({email}) requested {body.requested_role} access.", "warning", "/admin", user_id=admin.id)
+        mailer.send_email(
+            admin.email,
+            "OMNIS X: New investigator approval request",
+            f"{display_name} ({email}) requested {body.requested_role} access.\nOrganisation: {body.organisation or '—'}\nBadge/ID: {body.badge_or_employee_id or '—'}\n\nReview and approve or reject in the Admin Console (/admin).",
+        )
     db.commit()
     cloud_memory.save_user(u)
     return {"status": "pending", "message": "Request received. An administrator must verify and approve your account before you can sign in. You will set up two-factor authentication at first sign-in."}
@@ -268,7 +281,14 @@ def register_official(body: OfficialRegister, db: Session = Depends(get_db)) -> 
 def me(request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
     uid = getattr(request.state, "user_id", None)
     u = db.get(M.User, uid) if uid else None
-    return {"user": A.user_public(u, db) if u else None, "demo_accounts": config.DEMO_ACCOUNTS}
+    if u is None:
+        return {"user": None, "demo_accounts": config.DEMO_ACCOUNTS}
+    data = A.user_public(u, db)
+    is_approver = u.role == "admin" and (not config.PRIMARY_ADMIN_EMAIL or u.email.lower() == config.PRIMARY_ADMIN_EMAIL)
+    if is_approver:
+        cloud_memory.sync_state(db)
+        data["pending_approvals"] = sum(1 for _ in db.scalars(select(M.User.id).where(M.User.status == "pending")))
+    return {"user": data, "demo_accounts": config.DEMO_ACCOUNTS}
 
 
 @router.post("/auth/logout")

@@ -259,3 +259,159 @@ def sync_state(db: Session) -> None:
         except Exception:
             db.rollback()
             log.exception("Failed to sync state from Vercel Blob")
+
+
+def delete_user(uid: str) -> None:
+    """Remove persisted Blob records for a deleted user."""
+    if not enabled():
+        return
+    blob = _blob_client()
+    try:
+        urls = [i.url for i in blob.query_blobs(prefix=f"state/users/{uid}/")]
+        urls.extend(i.url for i in blob.query_blobs(prefix=f"state/users/{uid}.json") if i.pathname == f"state/users/{uid}.json")
+        if urls:
+            blob.delete_blob(urls)
+        for k in [k for k in _user_etags if k.startswith(f"state/users/{uid}")]:
+            _user_etags.pop(k, None)
+    except Exception:
+        log.exception("Failed to delete user %s from Vercel Blob", uid)
+
+
+def save_staged(token: str, manifest: dict[str, Any], files: dict[str, bytes]) -> None:
+    """Persist a staged intake submission and its files across serverless instances."""
+    if not enabled():
+        return
+    blob = _blob_client()
+    try:
+        blob.put_blob(
+            f"state/staging/{token}/manifest.json",
+            json.dumps(manifest).encode("utf-8"),
+            access="private",
+            content_type="application/json",
+            add_random_suffix=False,
+            allow_overwrite=True,
+            cache_control_max_age=0,
+        )
+        for fname, raw in files.items():
+            blob.put_blob(
+                f"state/staging/{token}/{fname}",
+                raw,
+                access="private",
+                content_type="application/octet-stream",
+                add_random_suffix=False,
+                allow_overwrite=True,
+                cache_control_max_age=0,
+            )
+    except Exception:
+        log.exception("Failed to persist staged submission %s to Vercel Blob", token)
+
+
+def load_staged(token: str, dest_dir: Any) -> dict[str, Any] | None:
+    """Restore a staged intake submission from Vercel Blob into `dest_dir`."""
+    if not enabled():
+        return None
+    blob = _blob_client()
+    try:
+        items = list(blob.query_blobs(prefix=f"state/staging/{token}/"))
+        m_item = next((i for i in items if i.pathname == f"state/staging/{token}/manifest.json"), None)
+        if m_item is None:
+            return None
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        manifest = _fetch_json(m_item)
+        (dest_dir / "manifest.json").write_text(json.dumps(manifest))
+        for item in items:
+            if item.pathname == m_item.pathname:
+                continue
+            fname = item.pathname.rsplit("/", 1)[-1]
+            sep = "&" if "?" in item.url else "?"
+            raw = blob.get_blob(f"{item.url}{sep}v={quote(str(item.etag or ''), safe='')}", access="private").body
+            (dest_dir / fname).write_bytes(raw)
+        return manifest
+    except Exception:
+        log.exception("Failed to restore staged submission %s from Vercel Blob", token)
+        return None
+
+
+def delete_staged(token: str) -> None:
+    """Delete staged blobs after commit."""
+    if not enabled():
+        return
+    blob = _blob_client()
+    try:
+        urls = [i.url for i in blob.query_blobs(prefix=f"state/staging/{token}/")]
+        if urls:
+            blob.delete_blob(urls)
+    except Exception:
+        log.debug("Failed to delete staged blobs for %s", token, exc_info=True)
+
+
+def save_evidence(stored_path: str, data: bytes) -> None:
+    """Persist sanitized/stored evidence binary to private Vercel Blob."""
+    if not enabled() or not stored_path:
+        return
+    blob = _blob_client()
+    norm = stored_path.replace("\\", "/").lstrip("/")
+    try:
+        blob.put_blob(
+            f"state/evidence/{norm}",
+            data,
+            access="private",
+            content_type="application/octet-stream",
+            add_random_suffix=False,
+            allow_overwrite=True,
+            cache_control_max_age=0,
+        )
+    except Exception:
+        log.exception("Failed to persist evidence %s to Vercel Blob", norm)
+
+
+def load_evidence(stored_path: str) -> bytes | None:
+    """Load an evidence binary from local cache or private Vercel Blob."""
+    if not stored_path:
+        return None
+    local = config.EVIDENCE_DIR / stored_path
+    if local.exists():
+        return local.read_bytes()
+    if not enabled():
+        return None
+    blob = _blob_client()
+    norm = stored_path.replace("\\", "/").lstrip("/")
+    try:
+        items = list(blob.query_blobs(prefix=f"state/evidence/{norm}"))
+        match = next((i for i in items if i.pathname == f"state/evidence/{norm}"), None)
+        if match is None:
+            return None
+        sep = "&" if "?" in match.url else "?"
+        data = blob.get_blob(f"{match.url}{sep}v={quote(str(match.etag or ''), safe='')}", access="private").body
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_bytes(data)
+        return data
+    except Exception:
+        log.exception("Failed to load evidence %s from Vercel Blob", norm)
+        return None
+
+
+def delete_evidence_prefix(inc_id: str) -> None:
+    """Delete stored evidence blobs for an incident."""
+    if not enabled() or not inc_id:
+        return
+    blob = _blob_client()
+    try:
+        urls = [i.url for i in blob.query_blobs(prefix=f"state/evidence/{inc_id}/")]
+        if urls:
+            blob.delete_blob(urls)
+    except Exception:
+        log.debug("Failed to delete evidence blobs for %s", inc_id, exc_info=True)
+
+
+def clear_all_evidence() -> None:
+    """Delete all stored evidence blobs (used by admin data reset)."""
+    if not enabled():
+        return
+    blob = _blob_client()
+    try:
+        urls = [i.url for i in blob.query_blobs(prefix="state/evidence/")]
+        if urls:
+            blob.delete_blob(urls)
+    except Exception:
+        log.debug("Failed to clear all evidence blobs", exc_info=True)

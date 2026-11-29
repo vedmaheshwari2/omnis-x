@@ -28,17 +28,35 @@ export default function Admin() {
 function Users() {
   const { data, error, loading, reload } = useApi<any[]>('/admin/users')
   const { data: orgs } = useApi<any[]>('/orgs')
-  const { toast } = useApp()
+  const { toast, refreshMe } = useApp()
   const [secret, setSecret] = useState<any>(null)
   const [nu, setNu] = useState<any>(null)
+  const [rejecting, setRejecting] = useState<{ id: string; email: string; name: string } | null>(null)
+  const [rejectReason, setRejectReason] = useState('')
+  const [filter, setFilter] = useState<'all' | 'pending' | 'active' | 'rejected' | 'suspended'>('all')
   const teams = (orgs || []).flatMap((o) => o.teams.map((t: any) => ({ value: t.id, label: `${t.name} · ${o.name}` })))
-  const act = async (fn: () => Promise<any>, msg: string) => { try { const r = await fn(); toast(msg, 'ok'); reload(); return r } catch (e: any) { toast(e.message, 'error') } }
+  const act = async (fn: () => Promise<any>, msg: string) => { try { const r = await fn(); toast(msg, 'ok'); reload(); refreshMe(); return r } catch (e: any) { toast(e.message, 'error') } }
   if (loading && !data) return <Loading rows={5} />
   if (error) return <ErrorState error={error} retry={reload} />
+  const counts = {
+    all: data!.length,
+    pending: data!.filter((u) => u.status === 'pending').length,
+    active: data!.filter((u) => u.status === 'active').length,
+    rejected: data!.filter((u) => u.status === 'rejected').length,
+    suspended: data!.filter((u) => u.status === 'suspended').length,
+  }
+  const rows = filter === 'all' ? data! : data!.filter((u) => u.status === filter)
   return (
-    <Panel title="Users" subtitle="Pending officials appear first. Verify identity with their organisation before approving." actions={<Button size="sm" variant="primary" onClick={() => setNu({ email: '', display_name: '', role: 'investigator', team_id: teams[0]?.value || '' })}>Create user</Button>} bodyClass="p-0">
+    <Panel title="Users" subtitle="Pending officials appear first. Verify identity with their organisation before approving." actions={<div className="flex flex-wrap items-center gap-1.5">
+      {(['all', 'pending', 'active', 'rejected', 'suspended'] as const).map((st) => (
+        <Button key={st} size="sm" variant={filter === st ? 'primary' : 'ghost'} onClick={() => setFilter(st)}>
+          {st} ({counts[st]})
+        </Button>
+      ))}
+      <Button size="sm" variant="primary" onClick={() => setNu({ email: '', display_name: '', role: 'investigator', team_id: teams[0]?.value || '' })}>Create user</Button>
+    </div>} bodyClass="p-0">
       <div className="overflow-x-auto"><table className="w-full text-[12.5px]"><thead><tr className="border-b border-line">{['User', 'Role', 'Team', 'Status', '2FA', 'Last sign-in', 'Actions'].map((h) => <th key={h} className="label text-left px-3 py-2">{h}</th>)}</tr></thead>
-        <tbody>{data!.map((u) => {
+        <tbody>{rows.map((u) => {
           const isProtected = !!u.protected || u.role === 'admin'
           return (
           <tr key={u.id} className="border-b border-line/50 align-top">
@@ -50,13 +68,24 @@ function Users() {
             <td className="px-3 py-2 mono text-faint">{when(u.last_login)}</td>
             <td className="px-3 py-2">{isProtected ? <span className="text-2xs text-faint">Protected</span> : <div className="flex flex-wrap gap-1">
               {u.status !== 'active' && <Button size="sm" variant="primary" onClick={() => act(() => api.patch(`/admin/users/${u.id}`, { status: 'active' }), 'Approved')}>Approve</Button>}
-              {u.status === 'pending' && <Button size="sm" variant="danger" onClick={() => act(() => api.patch(`/admin/users/${u.id}`, { status: 'rejected' }), 'Request rejected')}>Reject</Button>}
+              {u.status === 'pending' && <Button size="sm" variant="danger" onClick={() => { setRejecting({ id: u.id, email: u.email, name: u.display_name }); setRejectReason('') }}>Reject</Button>}
               {u.status === 'active' && <Button size="sm" variant="danger" onClick={() => act(() => api.patch(`/admin/users/${u.id}`, { status: 'suspended' }), 'Suspended — sessions revoked')}>Suspend</Button>}
-              {u.role !== 'citizen' && <Button size="sm" onClick={() => act(() => api.post(`/admin/users/${u.id}/reset-mfa`), '2FA reset — user re-enrols at next sign-in')}>Reset 2FA</Button>}
-              <Button size="sm" variant="ghost" onClick={async () => { const r = await act(() => api.post(`/admin/users/${u.id}/reset-password`), 'Password reset'); if (r) setSecret({ who: u.email, pw: r.temporary_password }) }}>Reset password</Button>
+              {u.status === 'rejected' && <Button size="sm" variant="ghost" onClick={() => act(() => api.del(`/admin/users/${u.id}`), 'User removed')}>Delete</Button>}
+              {u.role !== 'citizen' && u.status === 'active' && <Button size="sm" onClick={() => act(() => api.post(`/admin/users/${u.id}/reset-mfa`), '2FA reset — user re-enrols at next sign-in')}>Reset 2FA</Button>}
+              {u.status === 'active' && <Button size="sm" variant="ghost" onClick={async () => { const r = await act(() => api.post(`/admin/users/${u.id}/reset-password`), 'Password reset'); if (r) setSecret({ who: u.email, pw: r.temporary_password }) }}>Reset password</Button>}
             </div>}</td>
           </tr>
         )})}</tbody></table></div>
+      <Modal open={!!rejecting} onClose={() => setRejecting(null)} title="Reject investigator request">
+        {rejecting && <div className="space-y-3">
+          <p className="text-[13px] text-muted">Reject access request for <strong>{rejecting.name}</strong> ({rejecting.email})?</p>
+          <Field label="Reason (optional)"><input className="input" placeholder="e.g. Could not verify organisation ID" value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} /></Field>
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setRejecting(null)}>Cancel</Button>
+            <Button variant="danger" onClick={async () => { const target = rejecting; setRejecting(null); await act(() => api.patch(`/admin/users/${target.id}`, { status: 'rejected', ...(rejectReason.trim() ? { reason: rejectReason.trim() } : {}) }), 'Request rejected') }}>Reject request</Button>
+          </div>
+        </div>}
+      </Modal>
       <Modal open={!!secret} onClose={() => setSecret(null)} title="Temporary password (shown once)">
         <p className="text-[13px] text-muted">For {secret?.who}. Share it through a secure channel; the user should change it after signing in.</p>
         <div className="mono text-[15px] bg-surface border border-cyan/40 rounded p-3 mt-3 select-all">{secret?.pw}</div>

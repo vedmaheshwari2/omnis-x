@@ -20,7 +20,7 @@ from ..clock import now
 from ..engine import privacy, spectra
 from ..auth import current_actor
 from ..engine.common import ref, sha256_bytes
-from . import pipeline
+from . import cloud_memory, pipeline
 
 STAGING = config.DATA_DIR / "staging"
 STAGING.mkdir(parents=True, exist_ok=True)
@@ -108,6 +108,8 @@ def stage(files: list[tuple[str, bytes]], text: str = "", url: str = "", setting
             detections.append(det)
     manifest = {"created": time.time(), "items": items, "steps": steps, "detections": detections}
     (d / "manifest.json").write_text(json.dumps(manifest))
+    staged_files = {it["file"]: (d / it["file"]).read_bytes() for it in items if it.get("file") and (d / it["file"]).exists()}
+    cloud_memory.save_staged(token, manifest, staged_files)
     return {
         "token": token,
         "items": [{k: v for k, v in it.items() if k not in ("file",)} for it in items],
@@ -131,6 +133,9 @@ def _load(token: str) -> dict[str, Any]:
         raise IntakeError("Invalid staging token.")
     p = STAGING / token / "manifest.json"
     if not p.exists():
+        restored = cloud_memory.load_staged(token, STAGING / token)
+        if restored is not None:
+            return restored
         raise IntakeError("Staged submission not found or expired. Please re-submit the evidence.")
     return json.loads(p.read_text())
 
@@ -214,8 +219,10 @@ def commit(db: Session, token: str, details: dict[str, Any], decisions: dict[str
             dest_dir.mkdir(parents=True, exist_ok=True)
             dest = dest_dir / f"{ev.id}.bin"
             shutil.copyfile(STAGING / token / it["file"], dest)
-            ev.stored_path = str(dest.relative_to(config.EVIDENCE_DIR))
-            ev.stored_sha256 = sha256_bytes(dest.read_bytes())
+            raw_ev = dest.read_bytes()
+            ev.stored_path = str(dest.relative_to(config.EVIDENCE_DIR)).replace("\\", "/")
+            ev.stored_sha256 = sha256_bytes(raw_ev)
+            cloud_memory.save_evidence(ev.stored_path, raw_ev)
         db.add(ev)
         db.add(M.CustodyEvent(evidence_id=ev.id, incident_id=inc.id, user=current_actor.get(), action="ingest", sha256_expected=it["sha256"],
                               sha256_actual=ev.stored_sha256 or it["sha256"], integrity="baseline", at=now()))
@@ -244,4 +251,5 @@ def commit(db: Session, token: str, details: dict[str, Any], decisions: dict[str
         pipeline.reevaluate(db, focus_id=inc.id, reason=f"New evidence {', '.join(e.id for e in new_ev)} added to {inc.id}")
     db.flush()
     shutil.rmtree(STAGING / token, ignore_errors=True)
+    cloud_memory.delete_staged(token)
     return {"incident_id": inc.id, "investigation_id": inc.investigation_id, "stages": stage_log, "evidence_ids": [e.id for e in new_ev]}
