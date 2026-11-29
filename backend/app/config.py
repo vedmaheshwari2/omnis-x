@@ -25,6 +25,7 @@ def _database_url() -> str:
 
 
 DATABASE_URL = _database_url()
+EPHEMERAL_SQLITE = _ON_VERCEL and DATABASE_URL.startswith("sqlite")
 
 MAX_UPLOAD_BYTES = int(os.getenv("OMNIS_MAX_UPLOAD_MB", "10")) * 1024 * 1024
 MAX_FILES_PER_INCIDENT = int(os.getenv("OMNIS_MAX_FILES", "8"))

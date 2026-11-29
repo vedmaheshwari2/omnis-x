@@ -6,6 +6,7 @@ import base64
 import contextvars
 import hashlib
 import hmac
+import json
 import secrets
 import struct
 import time
@@ -14,6 +15,7 @@ from typing import Any
 from urllib.parse import quote
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import config, models as M
@@ -90,11 +92,55 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def _sign_session_payload(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
+    body = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    sig = hmac.new(config.SIGNING_KEY, body.encode(), hashlib.sha256).hexdigest()
+    return f"v1.{body}.{sig}"
+
+
+def _verify_session_payload(token: str, purpose: str) -> dict[str, Any] | None:
+    if not token.startswith("v1."):
+        return None
+    parts = token.split(".", 2)
+    if len(parts) != 3:
+        return None
+    _, body, sig = parts
+    expected = hmac.new(config.SIGNING_KEY, body.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        padded = body + "=" * (-len(body) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded))
+    except Exception:
+        return None
+    if payload.get("purpose") != purpose or int(payload.get("exp", 0)) <= int(time.time()):
+        return None
+    return payload
+
+
 def create_session(db: Session, user: M.User, ip: str, ua: str, purpose: str = "session", minutes: float | None = None) -> str:
-    token = secrets.token_urlsafe(32)
     t = utcnow()
-    db.add(M.Session(id=secrets.token_hex(8), token_hash=_hash(token), user_id=user.id, mfa_passed=purpose == "session", purpose=purpose,
-                     created_at=t, expires_at=t + timedelta(minutes=minutes if minutes else config.SESSION_HOURS * 60), last_seen=t,
+    expires_at = t + timedelta(minutes=minutes if minutes else config.SESSION_HOURS * 60)
+    sid = secrets.token_hex(8)
+    if config.EPHEMERAL_SQLITE:
+        exp_ts = int((expires_at.replace(tzinfo=timezone.utc)).timestamp())
+        token = _sign_session_payload({
+            "jti": secrets.token_hex(8),
+            "sid": sid,
+            "uid": user.id,
+            "email": user.email,
+            "handle": user.handle,
+            "display_name": user.display_name,
+            "role": user.role,
+            "is_demo": bool(user.is_demo),
+            "purpose": purpose,
+            "exp": exp_ts,
+        })
+    else:
+        token = secrets.token_urlsafe(32)
+    db.add(M.Session(id=sid, token_hash=_hash(token), user_id=user.id, mfa_passed=purpose == "session", purpose=purpose,
+                     created_at=t, expires_at=expires_at, last_seen=t,
                      ip=ip[:64], user_agent=ua[:300]))
     return token
 
@@ -103,11 +149,60 @@ def session_for(db: Session, token: str | None, purpose: str = "session") -> tup
     if not token:
         return None
     s = db.scalar(select(M.Session).where(M.Session.token_hash == _hash(token)))
-    if s is None or s.revoked or s.purpose != purpose or s.expires_at < utcnow():
+    if s is not None:
+        if s.revoked or s.purpose != purpose or s.expires_at < utcnow():
+            return None
+        u = db.get(M.User, s.user_id)
+        if u is None or u.status != "active":
+            return None
+        return s, u
+    if not config.EPHEMERAL_SQLITE:
         return None
-    u = db.get(M.User, s.user_id)
+    payload = _verify_session_payload(token, purpose)
+    if not payload:
+        return None
+    u = db.get(M.User, payload.get("uid", "")) or db.scalar(select(M.User).where(M.User.email == payload.get("email", "")))
+    if u is None:
+        try:
+            u = M.User(
+                id=str(payload["uid"])[:32],
+                handle=str(payload["handle"])[:64],
+                display_name=str(payload["display_name"])[:128],
+                email=str(payload["email"])[:200],
+                role=str(payload.get("role", "citizen"))[:32],
+                is_demo=bool(payload.get("is_demo", False)),
+                status="active",
+                created_at=utcnow(),
+            )
+            db.add(u)
+            db.flush()
+        except IntegrityError:
+            db.rollback()
+            u = db.get(M.User, payload.get("uid", "")) or db.scalar(select(M.User).where(M.User.email == payload.get("email", "")))
     if u is None or u.status != "active":
         return None
+    t = utcnow()
+    expires_at = datetime.fromtimestamp(int(payload["exp"]), tz=timezone.utc).replace(tzinfo=None)
+    s = M.Session(
+        id=str(payload.get("sid") or secrets.token_hex(8))[:24],
+        token_hash=_hash(token),
+        user_id=u.id,
+        mfa_passed=purpose == "session",
+        purpose=purpose,
+        created_at=t,
+        expires_at=expires_at,
+        last_seen=t,
+        ip=current_ip.get()[:64],
+        user_agent="",
+    )
+    try:
+        db.add(s)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        s = db.scalar(select(M.Session).where(M.Session.token_hash == _hash(token)))
+        if s is None or s.revoked or s.purpose != purpose or s.expires_at < utcnow():
+            return None
     return s, u
 
 

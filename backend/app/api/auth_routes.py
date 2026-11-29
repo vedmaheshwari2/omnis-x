@@ -260,7 +260,7 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)) 
         found[0].revoked = True
         A.audit(db, "logout", found[1].id, {}, actor=found[1].handle)
         db.commit()
-    response.delete_cookie(config.SESSION_COOKIE, path="/")
+    response.delete_cookie(config.SESSION_COOKIE, path="/", httponly=True, samesite="lax", secure=config.COOKIE_SECURE)
     return {"ok": True}
 
 
