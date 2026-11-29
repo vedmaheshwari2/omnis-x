@@ -207,6 +207,8 @@ def session_for(db: Session, token: str | None, purpose: str = "session") -> tup
 
 
 def needs_mfa(u: M.User) -> bool:
+    if config.PRIMARY_ADMIN_NO_MFA and config.PRIMARY_ADMIN_EMAIL and u.email.lower() == config.PRIMARY_ADMIN_EMAIL:
+        return False
     return u.role in MFA_REQUIRED_ROLES and not u.is_demo
 
 

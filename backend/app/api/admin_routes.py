@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .. import auth as A, models as M
+from .. import auth as A, config, models as M
 from ..access import Ctx, check_read_inv, require_official, require_roles
 from ..db import get_db
 from ..services import pipeline
@@ -26,8 +26,10 @@ def _temp_password() -> str:
 
 @router.get("/admin/users")
 def list_users(ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    is_approver = not config.PRIMARY_ADMIN_EMAIL or ctx.user.email.lower() == config.PRIMARY_ADMIN_EMAIL
     return [{**A.user_public(u, db), "requested_note": u.requested_note, "locked": bool(u.locked_until and u.locked_until > A.utcnow())}
-            for u in db.scalars(select(M.User).order_by(M.User.status, M.User.created_at.desc()))]
+            for u in db.scalars(select(M.User).order_by(M.User.status, M.User.created_at.desc()))
+            if is_approver or u.status != "pending"]
 
 
 class NewUser(BaseModel):
@@ -69,6 +71,8 @@ def patch_user(uid: str, body: UserPatch, ctx: Ctx = Depends(admin_only), db: Se
     u = db.get(M.User, uid)
     if u is None:
         raise HTTPException(404, "User not found")
+    if u.status == "pending" and config.PRIMARY_ADMIN_EMAIL and ctx.user.email.lower() != config.PRIMARY_ADMIN_EMAIL:
+        raise HTTPException(403, "Investigator approval requests can only be handled by the primary administrator.")
     if u.id == ctx.user.id and (body.status == "suspended" or (body.role and body.role != "admin")):
         raise HTTPException(400, "You cannot suspend or demote yourself.")
     changes = body.model_dump(exclude_none=True)

@@ -40,6 +40,10 @@ LLM_TIMEOUT_S = float(os.getenv("OMNIS_LLM_TIMEOUT", "20"))
 # Accounts. Demo accounts (one per role, password Omnis@123, no 2FA) are seeded unless OMNIS_DEMO_ACCOUNTS=0.
 DEMO_ACCOUNTS = os.getenv("OMNIS_DEMO_ACCOUNTS", "1") != "0"
 DEMO_PASSWORD = "Omnis@123"
+PRIMARY_ADMIN_EMAIL = os.getenv("OMNIS_PRIMARY_ADMIN_EMAIL", "").strip().lower()
+PRIMARY_ADMIN_PASSWORD = os.getenv("OMNIS_PRIMARY_ADMIN_PASSWORD", "")
+PRIMARY_ADMIN_NAME = os.getenv("OMNIS_PRIMARY_ADMIN_NAME", "OMNIS Administrator")
+PRIMARY_ADMIN_NO_MFA = os.getenv("OMNIS_PRIMARY_ADMIN_NO_MFA", "0") == "1"
 SESSION_HOURS = float(os.getenv("OMNIS_SESSION_HOURS", "8"))
 COOKIE_SECURE = os.getenv("OMNIS_COOKIE_SECURE", "1" if _ON_VERCEL else "0") == "1"  # set to 1 behind HTTPS
 SESSION_COOKIE = "omnis_session"

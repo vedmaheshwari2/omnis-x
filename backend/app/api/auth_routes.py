@@ -238,7 +238,10 @@ def register_official(body: OfficialRegister, db: Session = Depends(get_db)) -> 
                requested_note=f"Organisation: {body.organisation} · ID: {body.badge_or_employee_id} · {body.note}".strip())
     db.add(u)
     A.audit(db, "official_registration_requested", u.id, {"requested_role": body.requested_role, "organisation": body.organisation}, actor=handle)
-    for admin in db.scalars(select(M.User).where(M.User.role == "admin", M.User.status == "active")):
+    admin_query = select(M.User).where(M.User.role == "admin", M.User.status == "active")
+    if config.PRIMARY_ADMIN_EMAIL:
+        admin_query = admin_query.where(M.User.email == config.PRIMARY_ADMIN_EMAIL)
+    for admin in db.scalars(admin_query):
         pipeline.notify(db, "Official account awaiting approval", f"{body.display_name} ({email}) requested {body.requested_role} access.", "warning", "/admin", user_id=admin.id)
     db.commit()
     return {"status": "pending", "message": "Request received. An administrator must verify and approve your account before you can sign in. You will set up two-factor authentication at first sign-in."}

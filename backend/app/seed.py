@@ -2,10 +2,10 @@
 accounts are then suspended)."""
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from . import config, models as M
-from .auth import hash_password, utcnow
+from .auth import hash_password, utcnow, verify_password
 
 DEMO_USERS = [
     # handle, display name, email, role, team key
@@ -38,6 +38,45 @@ def demo_org_and_teams(db) -> tuple[M.Organisation, dict[str, M.Team]]:
     return org, teams
 
 
+def _seed_primary_admin(db) -> None:
+    if not (config.PRIMARY_ADMIN_EMAIL and config.PRIMARY_ADMIN_PASSWORD):
+        return
+    u = db.scalar(select(M.User).where(M.User.email == config.PRIMARY_ADMIN_EMAIL))
+    if u is None:
+        handle = config.PRIMARY_ADMIN_EMAIL.split("@")[0][:40] or "primary.admin"
+        if db.scalar(select(M.User).where(M.User.handle == handle)):
+            handle = f"{handle}.admin"
+        u = M.User(
+            id="USR-primary-admin",
+            handle=handle,
+            display_name=config.PRIMARY_ADMIN_NAME,
+            email=config.PRIMARY_ADMIN_EMAIL,
+            role="admin",
+            is_demo=False,
+            status="active",
+            org_id=default_org_id(db),
+            password_hash=hash_password(config.PRIMARY_ADMIN_PASSWORD),
+            created_at=utcnow(),
+        )
+        db.add(u)
+        db.flush()
+    else:
+        u.role = "admin"
+        u.status = "active"
+        u.is_demo = False
+        if not u.password_hash or not verify_password(config.PRIMARY_ADMIN_PASSWORD, u.password_hash):
+            u.password_hash = hash_password(config.PRIMARY_ADMIN_PASSWORD)
+        if not u.org_id:
+            u.org_id = default_org_id(db)
+    # Remove any investigator approval notifications routed to other admin accounts.
+    db.execute(
+        delete(M.Notification).where(
+            M.Notification.title == "Official account awaiting approval",
+            M.Notification.user_id != u.id,
+        )
+    )
+
+
 def seed_accounts() -> None:
     from .db import SessionLocal
 
@@ -46,6 +85,7 @@ def seed_accounts() -> None:
         if not config.DEMO_ACCOUNTS:
             for u in db.scalars(select(M.User).where(M.User.is_demo.is_(True))):
                 u.status = "suspended"
+            _seed_primary_admin(db)
             db.commit()
             return
         org, teams = demo_org_and_teams(db)
@@ -58,6 +98,7 @@ def seed_accounts() -> None:
             u.status = "active"
             u.org_id = org.id if role != "citizen" else None
             u.team_id = teams[team].id if team else None
+        _seed_primary_admin(db)
         db.commit()
     finally:
         db.close()
