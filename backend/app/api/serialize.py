@@ -27,7 +27,7 @@ def incident_brief(i: M.Incident) -> dict[str, Any]:
 def evidence(e: M.Evidence) -> dict[str, Any]:
     meta = dict(e.meta or {})
     return {"id": e.id, "incident_id": e.incident_id, "kind": e.kind, "filename": e.filename, "mime": e.mime, "size": e.size, "sha256": e.sha256,
-            "extracted_text": e.extracted_text, "meta": meta, "perceptual_hash": e.perceptual_hash, "has_file": bool(e.stored_path), "created_at": iso(e.created_at)}
+            "extracted_text": e.extracted_text, "meta": meta, "perceptual_hash": e.perceptual_hash, "has_file": bool(e.stored_path or e.content_bytes), "created_at": iso(e.created_at)}
 
 
 def indicator(i: M.Indicator) -> dict[str, Any]:

@@ -54,8 +54,9 @@ def system_status(db: Session = Depends(get_db), ctx: Ctx = Depends(get_ctx)) ->
     ocr = spectra.tesseract_status()
     qr = spectra.qr_status()
     return {
-        "version": config.APP_VERSION, "time": now().isoformat(), "database": "sqlite" if config.DATABASE_URL.startswith("sqlite") else "sql",
-        "cloud_memory": {"enabled": cloud_memory.enabled(), "provider": "vercel_blob" if cloud_memory.enabled() else "local"},
+        "version": config.APP_VERSION, "time": now().isoformat(), "database": "sqlite" if config.DATABASE_URL.startswith("sqlite") else "postgresql",
+        "ephemeral_db": config.EPHEMERAL_SQLITE,
+        "cloud_memory": {"enabled": cloud_memory.enabled(), "suspended": cloud_memory.is_suspended(), "provider": "vercel_blob" if cloud_memory.enabled() else ("sql" if not config.EPHEMERAL_SQLITE else "ephemeral")},
         "email": mailer.status(),
         "auth": "demo" if config.DEMO_ACCOUNTS else "accounts", "ai": llm.status(), "ocr": ocr, "qr": qr, "role": ctx.role,
         "embeddings": {"mode": "sentence-embeddings" if config.EMBEDDINGS_MODEL else "tf-idf", "note": "Semantic similarity uses TF-IDF with generic-phrase down-weighting unless an embedding model is configured."},
@@ -480,7 +481,7 @@ async def _read_files(files: list[UploadFile]) -> list[tuple[str, bytes]]:
 @router.post("/intake/stage")
 async def intake_stage(text: str = Form(""), url: str = Form(""), files: list[UploadFile] = File(default=[]), db: Session = Depends(get_db)) -> dict[str, Any]:
     try:
-        return intake.stage(await _read_files(files), text=text, url=url, settings=M.all_settings(db))
+        return intake.stage(await _read_files(files), text=text, url=url, settings=M.all_settings(db), db=db)
     except (intake.IntakeError, ValueError) as exc:
         raise HTTPException(400, str(exc))
 
@@ -491,9 +492,9 @@ class MaskPreview(BaseModel):
 
 
 @router.post("/intake/preview-mask")
-def intake_preview_mask(body: MaskPreview) -> dict[str, Any]:
+def intake_preview_mask(body: MaskPreview, db: Session = Depends(get_db)) -> dict[str, Any]:
     try:
-        return {"items": intake.preview_masked(body.token, body.decisions)}
+        return {"items": intake.preview_masked(body.token, body.decisions, db=db)}
     except intake.IntakeError as exc:
         raise HTTPException(400, str(exc))
 
@@ -558,7 +559,7 @@ async def add_evidence(inc_id: str, text: str = Form(""), url: str = Form(""), f
     i = check_write_inc(db, ctx, inc_id)
     before = (i.confidence_level, i.completeness_level)
     try:
-        st = intake.stage(await _read_files(files), text=text, url=url, settings=M.all_settings(db))
+        st = intake.stage(await _read_files(files), text=text, url=url, settings=M.all_settings(db), db=db)
         if not st["items"]:
             raise intake.IntakeError("No evidence supplied.")
         res = intake.commit(db, st["token"], {}, None, incident_id=inc_id)
@@ -607,12 +608,14 @@ def get_evidence(ev_id: str, db: Session = Depends(get_db), ctx: Ctx = OFFICIAL)
 def evidence_file(ev_id: str, db: Session = Depends(get_db), ctx: Ctx = OFFICIAL) -> Response:
     e = _get(db, M.Evidence, ev_id)
     check_read_inc(db, ctx, e.incident_id)
-    if not e.stored_path:
+    if not e.stored_path and e.content_bytes is None:
         raise HTTPException(404, "No stored file for this evidence item.")
-    path = (config.EVIDENCE_DIR / e.stored_path).resolve()
-    if config.EVIDENCE_DIR.resolve() not in path.parents:  # path-traversal guard
-        raise HTTPException(404, "File not found.")
-    data = cloud_memory.load_evidence(e.stored_path)
+    data = e.content_bytes
+    if data is None and e.stored_path:
+        path = (config.EVIDENCE_DIR / e.stored_path).resolve()
+        if config.EVIDENCE_DIR.resolve() not in path.parents:  # path-traversal guard
+            raise HTTPException(404, "File not found.")
+        data = cloud_memory.load_evidence(e.stored_path)
     if data is None:
         raise HTTPException(404, "File not found.")
     from ..engine.common import sha256_bytes

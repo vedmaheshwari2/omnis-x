@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Optional
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, select
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint, select
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from .clock import now
@@ -246,6 +246,7 @@ class Evidence(Base):
     kind: Mapped[str] = mapped_column(String(16))  # text | url | email | image | pdf | qr
     filename: Mapped[str] = mapped_column(String(255), default="")
     stored_path: Mapped[str] = mapped_column(String(512), default="")
+    content_bytes: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)
     mime: Mapped[str] = mapped_column(String(64), default="text/plain")
     size: Mapped[int] = mapped_column(Integer, default=0)
     sha256: Mapped[str] = mapped_column(String(64), default="", index=True)
@@ -479,6 +480,14 @@ class Setting(Base):
     __tablename__ = "settings"
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[Any] = mapped_column(JSON)
+
+
+class StagedSubmission(Base):
+    __tablename__ = "staged_submissions"
+    token: Mapped[str] = mapped_column(String(64), primary_key=True)
+    manifest: Mapped[dict[str, Any]] = mapped_column(JSON)
+    files_b64: Mapped[dict[str, str]] = mapped_column(JSON, default=dict)
+    created_ts: Mapped[float] = mapped_column(Float, index=True)
 
 
 DEFAULT_SETTINGS: dict[str, Any] = {

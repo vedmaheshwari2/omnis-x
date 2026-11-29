@@ -24,10 +24,28 @@ _user_etags: dict[str, str] = {}
 _orgs_etag: str | None = None
 _last_sync_at: float = 0.0
 _known_urls: dict[str, str] = {}
+_blob_suspended: bool = False
 
 
 def enabled() -> bool:
-    return bool(config.EPHEMERAL_SQLITE and os.getenv("BLOB_READ_WRITE_TOKEN"))
+    return bool(not _blob_suspended and config.EPHEMERAL_SQLITE and os.getenv("BLOB_READ_WRITE_TOKEN"))
+
+
+def is_suspended() -> bool:
+    return _blob_suspended
+
+
+def _handle_blob_error(exc: Exception) -> bool:
+    """If Vercel Blob is suspended / returning 403 quota errors, disable Blob sync cleanly."""
+    global _blob_suspended
+    name = type(exc).__name__
+    msg = str(exc).lower()
+    if "suspended" in name.lower() or "suspended" in msg or "403" in msg or "forbidden" in msg:
+        if not _blob_suspended:
+            _blob_suspended = True
+            log.warning("Vercel Blob store is suspended or inaccessible; disabling Blob sync (%s). Connect PostgreSQL (DATABASE_URL) for persistent storage.", name)
+        return True
+    return False
 
 
 def _blob_client():
@@ -98,8 +116,9 @@ def save_user(u: M.User) -> None:
     }
     try:
         _put_versioned_json(f"state/users/{u.id}", payload)
-    except Exception:
-        log.exception("Failed to persist user %s to Vercel Blob", u.id)
+    except Exception as exc:
+        if not _handle_blob_error(exc):
+            log.exception("Failed to persist user %s to Vercel Blob", u.id)
 
 
 def save_orgs_teams(db: Session) -> None:
@@ -118,8 +137,9 @@ def save_orgs_teams(db: Session) -> None:
     }
     try:
         _put_versioned_json("state/orgs_teams", payload)
-    except Exception:
-        log.exception("Failed to persist orgs/teams to Vercel Blob")
+    except Exception as exc:
+        if not _handle_blob_error(exc):
+            log.exception("Failed to persist orgs/teams to Vercel Blob")
 
 
 def _parse_dt(val: str | None) -> datetime:
@@ -224,6 +244,9 @@ def sync_state(db: Session, *, force: bool = True) -> None:
                 try:
                     rec = _fetch_json(item)
                 except Exception as exc:
+                    if _handle_blob_error(exc):
+                        db.rollback()
+                        return
                     # A concurrent write/delete can prune this version between query_blobs and get_blob.
                     log.debug("Skipping stale/missing user blob %s: %s", item.pathname, exc)
                     continue
@@ -275,9 +298,10 @@ def sync_state(db: Session, *, force: bool = True) -> None:
             _reconcile_approval_notifications(db)
             db.commit()
             _last_sync_at = time.monotonic()
-        except Exception:
+        except Exception as exc:
             db.rollback()
-            log.exception("Failed to sync state from Vercel Blob")
+            if not _handle_blob_error(exc):
+                log.exception("Failed to sync state from Vercel Blob")
 
 
 def delete_user(uid: str) -> None:
@@ -292,8 +316,9 @@ def delete_user(uid: str) -> None:
             blob.delete_blob(urls)
         for k in [k for k in _user_etags if k.startswith(f"state/users/{uid}")]:
             _user_etags.pop(k, None)
-    except Exception:
-        log.exception("Failed to delete user %s from Vercel Blob", uid)
+    except Exception as exc:
+        if not _handle_blob_error(exc):
+            log.exception("Failed to delete user %s from Vercel Blob", uid)
 
 
 def save_staged(token: str, manifest: dict[str, Any], files: dict[str, bytes]) -> None:
@@ -321,8 +346,9 @@ def save_staged(token: str, manifest: dict[str, Any], files: dict[str, bytes]) -
                 allow_overwrite=True,
                 cache_control_max_age=0,
             )
-    except Exception:
-        log.exception("Failed to persist staged submission %s to Vercel Blob", token)
+    except Exception as exc:
+        if not _handle_blob_error(exc):
+            log.exception("Failed to persist staged submission %s to Vercel Blob", token)
 
 
 def load_staged(token: str, dest_dir: Any) -> dict[str, Any] | None:
@@ -346,8 +372,9 @@ def load_staged(token: str, dest_dir: Any) -> dict[str, Any] | None:
             raw = blob.get_blob(f"{item.url}{sep}v={quote(str(item.etag or ''), safe='')}", access="private").body
             (dest_dir / fname).write_bytes(raw)
         return manifest
-    except Exception:
-        log.exception("Failed to restore staged submission %s from Vercel Blob", token)
+    except Exception as exc:
+        if not _handle_blob_error(exc):
+            log.exception("Failed to restore staged submission %s from Vercel Blob", token)
         return None
 
 
@@ -380,8 +407,9 @@ def save_evidence(stored_path: str, data: bytes) -> None:
             allow_overwrite=True,
             cache_control_max_age=0,
         )
-    except Exception:
-        log.exception("Failed to persist evidence %s to Vercel Blob", norm)
+    except Exception as exc:
+        if not _handle_blob_error(exc):
+            log.exception("Failed to persist evidence %s to Vercel Blob", norm)
 
 
 def load_evidence(stored_path: str) -> bytes | None:
@@ -405,8 +433,9 @@ def load_evidence(stored_path: str) -> bytes | None:
         local.parent.mkdir(parents=True, exist_ok=True)
         local.write_bytes(data)
         return data
-    except Exception:
-        log.exception("Failed to load evidence %s from Vercel Blob", norm)
+    except Exception as exc:
+        if not _handle_blob_error(exc):
+            log.exception("Failed to load evidence %s from Vercel Blob", norm)
         return None
 
 

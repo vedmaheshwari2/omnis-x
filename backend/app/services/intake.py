@@ -6,6 +6,7 @@ hashes are kept.
 """
 from __future__ import annotations
 
+import base64
 import json
 import secrets
 import shutil
@@ -13,6 +14,7 @@ import time
 from datetime import datetime
 from typing import Any
 
+from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
 from .. import config, models as M
@@ -39,7 +41,7 @@ def _cleanup_staging() -> None:
             shutil.rmtree(d, ignore_errors=True)
 
 
-def stage(files: list[tuple[str, bytes]], text: str = "", url: str = "", settings: dict[str, Any] | None = None) -> dict[str, Any]:
+def stage(files: list[tuple[str, bytes]], text: str = "", url: str = "", settings: dict[str, Any] | None = None, *, db: Session | None = None) -> dict[str, Any]:
     _cleanup_staging()
     settings = settings or {}
     if len(files) > config.MAX_FILES_PER_INCIDENT:
@@ -109,6 +111,16 @@ def stage(files: list[tuple[str, bytes]], text: str = "", url: str = "", setting
     manifest = {"created": time.time(), "items": items, "steps": steps, "detections": detections}
     (d / "manifest.json").write_text(json.dumps(manifest))
     staged_files = {it["file"]: (d / it["file"]).read_bytes() for it in items if it.get("file") and (d / it["file"]).exists()}
+    if db is not None:
+        cutoff = time.time() - STAGING_TTL_S
+        db.execute(delete(M.StagedSubmission).where(M.StagedSubmission.created_ts < cutoff))
+        db.add(M.StagedSubmission(
+            token=token,
+            manifest=manifest,
+            files_b64={fname: base64.b64encode(raw).decode("ascii") for fname, raw in staged_files.items()},
+            created_ts=manifest["created"],
+        ))
+        db.commit()
     cloud_memory.save_staged(token, manifest, staged_files)
     return {
         "token": token,
@@ -119,8 +131,8 @@ def stage(files: list[tuple[str, bytes]], text: str = "", url: str = "", setting
     }
 
 
-def preview_masked(token: str, decisions: dict[str, bool]) -> list[dict[str, Any]]:
-    m = _load(token)
+def preview_masked(token: str, decisions: dict[str, bool], *, db: Session | None = None) -> list[dict[str, Any]]:
+    m = _load(token, db=db)
     out = []
     for it in m["items"]:
         dets = [x for x in m["detections"] if x["item"] == it["sid"]]
@@ -128,12 +140,21 @@ def preview_masked(token: str, decisions: dict[str, bool]) -> list[dict[str, Any
     return out
 
 
-def _load(token: str) -> dict[str, Any]:
+def _load(token: str, db: Session | None = None) -> dict[str, Any]:
     if not token or "/" in token or ".." in token:
         raise IntakeError("Invalid staging token.")
-    p = STAGING / token / "manifest.json"
+    dest_dir = STAGING / token
+    p = dest_dir / "manifest.json"
     if not p.exists():
-        restored = cloud_memory.load_staged(token, STAGING / token)
+        if db is not None:
+            row = db.get(M.StagedSubmission, token)
+            if row is not None:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                (dest_dir / "manifest.json").write_text(json.dumps(row.manifest))
+                for fname, b64 in (row.files_b64 or {}).items():
+                    (dest_dir / fname).write_bytes(base64.b64decode(b64))
+                return row.manifest
+        restored = cloud_memory.load_staged(token, dest_dir)
         if restored is not None:
             return restored
         raise IntakeError("Staged submission not found or expired. Please re-submit the evidence.")
@@ -142,7 +163,7 @@ def _load(token: str) -> dict[str, Any]:
 
 def commit(db: Session, token: str, details: dict[str, Any], decisions: dict[str, bool] | None = None, *, incident_id: str | None = None) -> dict[str, Any]:
     """Create (or extend, when incident_id is given) an incident from staged evidence and analyse it."""
-    m = _load(token)
+    m = _load(token, db=db)
     decisions = decisions or {}
     items = m["items"]
     stage_log: list[dict[str, Any]] = []
@@ -222,6 +243,7 @@ def commit(db: Session, token: str, details: dict[str, Any], decisions: dict[str
             raw_ev = dest.read_bytes()
             ev.stored_path = str(dest.relative_to(config.EVIDENCE_DIR)).replace("\\", "/")
             ev.stored_sha256 = sha256_bytes(raw_ev)
+            ev.content_bytes = raw_ev
             cloud_memory.save_evidence(ev.stored_path, raw_ev)
         db.add(ev)
         db.add(M.CustodyEvent(evidence_id=ev.id, incident_id=inc.id, user=current_actor.get(), action="ingest", sha256_expected=it["sha256"],
@@ -249,6 +271,7 @@ def commit(db: Session, token: str, details: dict[str, Any], decisions: dict[str
     pipeline.analyze_incident(db, inc, preserved + old_preserved, stage_log)
     if extending:
         pipeline.reevaluate(db, focus_id=inc.id, reason=f"New evidence {', '.join(e.id for e in new_ev)} added to {inc.id}")
+    db.execute(delete(M.StagedSubmission).where(M.StagedSubmission.token == token))
     db.flush()
     shutil.rmtree(STAGING / token, ignore_errors=True)
     cloud_memory.delete_staged(token)

@@ -6,16 +6,22 @@ import { useApi } from '../lib/hooks'
 import { useApp } from '../lib/store'
 
 export default function Admin() {
-  const { can } = useApp()
+  const { can, status } = useApp()
   const tabs = [
     ...(can('admin') ? [{ id: 'users', label: 'Users & approvals' }, { id: 'orgs', label: 'Teams & organisations' }] : []),
     ...(can('admin', 'supervisor') ? [{ id: 'access', label: 'Access requests' }] : []),
     ...(can('admin', 'auditor') ? [{ id: 'audit', label: 'Audit log' }] : []),
   ]
   const [tab, setTab] = useState(new URLSearchParams(location.search).get('tab') || tabs[0]?.id)
+  const storageAlert = status?.ephemeral_db && !status?.cloud_memory?.enabled
   return (
     <>
       <PageHeader title="Admin console" purpose="Account approvals, roles, teams, need-to-know access decisions and the security audit log. Every action here is audited." />
+      {storageAlert && (
+        <div className="mb-4 rounded-lg border border-amber/40 bg-amber/10 px-4 py-3 text-[12.5px] text-ink">
+          <strong>Database persistence needed:</strong> {status?.cloud_memory?.suspended ? 'Vercel Blob store quota is exceeded/suspended' : 'No persistent database is connected'}. Connect a free <strong>Neon Postgres</strong> database in Vercel Project → Storage (setting <code className="mono">DATABASE_URL</code>) so new accounts, approvals, and uploads persist across server restarts.
+        </div>
+      )}
       <Tabs value={tab} onChange={setTab} tabs={tabs} />
       {tab === 'users' && <Users />}
       {tab === 'orgs' && <Orgs />}

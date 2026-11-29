@@ -61,7 +61,7 @@ def get_db() -> Iterator[Session]:
 def _migrate_add_columns() -> list[str]:
     """Idempotent lightweight migration: add any model column missing from an existing table
     (older databases keep working). Returns the DDL statements that were applied."""
-    from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, inspect
+    from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, LargeBinary, inspect
 
     insp = inspect(engine)
     applied = []
@@ -77,7 +77,7 @@ def _migrate_add_columns() -> list[str]:
                 default = col.default.arg if (col.default is not None and getattr(col.default, "is_scalar", False)) else None
                 if default is None and not col.nullable:
                     t = col.type
-                    default = False if isinstance(t, Boolean) else 0 if isinstance(t, (Integer, Float)) else "{}" if isinstance(t, JSON) else None if isinstance(t, DateTime) else ""
+                    default = False if isinstance(t, Boolean) else 0 if isinstance(t, (Integer, Float)) else "{}" if isinstance(t, JSON) else None if isinstance(t, (DateTime, LargeBinary)) else ""
                 if isinstance(default, bool):
                     ddl += f" DEFAULT {1 if default else 0}"
                 elif isinstance(default, (int, float)):

@@ -133,6 +133,9 @@ def create_session(db: Session, user: M.User, ip: str, ua: str, purpose: str = "
             "handle": user.handle,
             "display_name": user.display_name,
             "role": user.role,
+            "team_id": user.team_id,
+            "org_id": user.org_id,
+            "mfa_enabled": bool(user.mfa_enabled),
             "is_demo": bool(user.is_demo),
             "purpose": purpose,
             "exp": exp_ts,
@@ -164,12 +167,29 @@ def session_for(db: Session, token: str | None, purpose: str = "session") -> tup
     u = db.get(M.User, payload.get("uid", "")) or db.scalar(select(M.User).where(M.User.email == payload.get("email", "")))
     if u is None:
         try:
+            org_id = payload.get("org_id")
+            if org_id and db.get(M.Organisation, org_id) is None:
+                org_id = None
+            team_id = payload.get("team_id")
+            if team_id and db.get(M.Team, team_id) is None:
+                team_id = None
+            role = str(payload.get("role", "citizen"))[:32]
+            if role in ("analyst", "investigator", "supervisor") and not team_id:
+                orgs = list(db.scalars(select(M.Organisation).where(M.Organisation.is_demo.is_(False))))
+                if len(orgs) == 1:
+                    org_id = orgs[0].id
+                    teams = list(db.scalars(select(M.Team).where(M.Team.org_id == org_id, M.Team.is_demo.is_(False))))
+                    if len(teams) == 1:
+                        team_id = teams[0].id
             u = M.User(
                 id=str(payload["uid"])[:32],
                 handle=str(payload["handle"])[:64],
                 display_name=str(payload["display_name"])[:128],
                 email=str(payload["email"])[:200],
-                role=str(payload.get("role", "citizen"))[:32],
+                role=role,
+                team_id=team_id,
+                org_id=org_id,
+                mfa_enabled=bool(payload.get("mfa_enabled", False)),
                 is_demo=bool(payload.get("is_demo", False)),
                 status="active",
                 created_at=utcnow(),

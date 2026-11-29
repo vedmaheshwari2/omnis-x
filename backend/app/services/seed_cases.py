@@ -392,7 +392,7 @@ def ensure_operational_cases(db: Session) -> dict[str, Any]:
         with simulated(sp["at"]):
             rep: M.User = sp["reporter"]
             A.current_actor.set(rep.handle)
-            st = intake.stage(sp.get("files") or [], text=sp.get("text", ""), settings=settings)
+            st = intake.stage(sp.get("files") or [], text=sp.get("text", ""), settings=settings, db=db)
             details: dict[str, Any] = {
                 "title": sp["title"],
                 "description": sp["description"],
