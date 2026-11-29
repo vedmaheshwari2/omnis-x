@@ -8,16 +8,21 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from .. import auth as A, config, models as M
 from ..access import Ctx, check_read_inv, require_official, require_roles
 from ..db import get_db
-from ..services import pipeline
+from ..services import cloud_memory, pipeline
 
 router = APIRouter(prefix="/api")
 admin_only = require_roles("admin")
+_STATUS_ORDER = {"pending": 0, "active": 1, "rejected": 2, "suspended": 3}
+
+
+def _is_protected_admin(u: M.User) -> bool:
+    return u.role == "admin" or bool(config.PRIMARY_ADMIN_EMAIL and u.email.lower() == config.PRIMARY_ADMIN_EMAIL)
 
 
 def _temp_password() -> str:
@@ -26,10 +31,16 @@ def _temp_password() -> str:
 
 @router.get("/admin/users")
 def list_users(ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    cloud_memory.sync_state(db)
     is_approver = not config.PRIMARY_ADMIN_EMAIL or ctx.user.email.lower() == config.PRIMARY_ADMIN_EMAIL
-    return [{**A.user_public(u, db), "requested_note": u.requested_note, "locked": bool(u.locked_until and u.locked_until > A.utcnow())}
-            for u in db.scalars(select(M.User).order_by(M.User.status, M.User.created_at.desc()))
-            if is_approver or u.status != "pending"]
+    rows = [
+        u for u in db.scalars(select(M.User))
+        if is_approver or u.status != "pending"
+    ]
+    rows.sort(key=lambda u: (_STATUS_ORDER.get(u.status, 9), -(u.created_at.timestamp() if u.created_at else 0)))
+    return [{**A.user_public(u, db), "requested_note": u.requested_note, "locked": bool(u.locked_until and u.locked_until > A.utcnow()),
+             "protected": _is_protected_admin(u)}
+            for u in rows]
 
 
 class NewUser(BaseModel):
@@ -42,6 +53,9 @@ class NewUser(BaseModel):
 
 @router.post("/admin/users")
 def create_user(body: NewUser, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
+    cloud_memory.sync_state(db)
+    if body.role == "admin":
+        raise HTTPException(403, "Administrator is the highest role and cannot be created or assigned here.")
     email = body.email.strip().lower()
     if db.scalar(select(M.User).where(M.User.email == email)):
         raise HTTPException(409, "Email already registered.")
@@ -54,12 +68,13 @@ def create_user(body: NewUser, ctx: Ctx = Depends(admin_only), db: Session = Dep
     db.add(u)
     A.audit(db, "user_created", u.id, {"role": body.role})
     db.commit()
+    cloud_memory.save_user(u)
     return {"user": A.user_public(u, db), "temporary_password": pw,
             "note": "Share this temporary password securely; it is shown once. Officials set up two-factor authentication at first sign-in."}
 
 
 class UserPatch(BaseModel):
-    status: Optional[Literal["pending", "active", "suspended"]] = None
+    status: Optional[Literal["pending", "active", "rejected", "suspended"]] = None
     role: Optional[Literal["citizen", "analyst", "investigator", "supervisor", "auditor", "admin"]] = None
     team_id: Optional[str] = None
     org_id: Optional[str] = None
@@ -68,23 +83,30 @@ class UserPatch(BaseModel):
 
 @router.patch("/admin/users/{uid}")
 def patch_user(uid: str, body: UserPatch, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
+    cloud_memory.sync_state(db)
     u = db.get(M.User, uid)
     if u is None:
         raise HTTPException(404, "User not found")
+    if _is_protected_admin(u):
+        raise HTTPException(403, "Administrator is the highest role and cannot be edited or suspended.")
     if u.status == "pending" and config.PRIMARY_ADMIN_EMAIL and ctx.user.email.lower() != config.PRIMARY_ADMIN_EMAIL:
         raise HTTPException(403, "Investigator approval requests can only be handled by the primary administrator.")
-    if u.id == ctx.user.id and (body.status == "suspended" or (body.role and body.role != "admin")):
-        raise HTTPException(400, "You cannot suspend or demote yourself.")
+    if body.role == "admin":
+        raise HTTPException(403, "Administrator is the highest role and cannot be assigned here.")
     changes = body.model_dump(exclude_none=True)
     if body.status:
         u.status = body.status
-        if body.status == "suspended":
+        if body.status in ("suspended", "rejected"):
             for s in db.scalars(select(M.Session).where(M.Session.user_id == u.id, M.Session.revoked.is_(False))):
                 s.revoked = True
         if body.status == "active":
             u.locked_until = None
             u.failed_logins = 0
             pipeline.notify(db, "Account approved", "You can now sign in.", "info", "/", user_id=u.id)
+        if body.status in ("active", "rejected"):
+            for n in db.scalars(select(M.Notification).where(M.Notification.title == "Official account awaiting approval")):
+                if f"({u.email.lower()})" in n.body.lower():
+                    db.delete(n)
     if body.role:
         u.role = body.role
     if body.team_id:
@@ -97,27 +119,35 @@ def patch_user(uid: str, body: UserPatch, ctx: Ctx = Depends(admin_only), db: Se
         if db.get(M.Organisation, body.org_id) is None:
             raise HTTPException(400, "Unknown organisation")
         u.org_id = body.org_id
-    A.audit(db, "user_updated", u.id, changes)
+    A.audit(db, "user_rejected" if body.status == "rejected" else "user_updated", u.id, changes)
     db.commit()
+    cloud_memory.save_user(u)
     return A.user_public(u, db)
 
 
 @router.post("/admin/users/{uid}/reset-mfa")
 def reset_mfa(uid: str, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
+    cloud_memory.sync_state(db)
     u = db.get(M.User, uid)
     if u is None:
         raise HTTPException(404, "User not found")
+    if _is_protected_admin(u):
+        raise HTTPException(403, "Administrator is the highest role and cannot be edited or reset.")
     u.mfa_enabled, u.mfa_secret = False, ""
     A.audit(db, "mfa_reset", u.id, {})
     db.commit()
+    cloud_memory.save_user(u)
     return {"ok": True, "note": "The user will enrol a new authenticator at next sign-in."}
 
 
 @router.post("/admin/users/{uid}/reset-password")
 def reset_password(uid: str, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
+    cloud_memory.sync_state(db)
     u = db.get(M.User, uid)
     if u is None:
         raise HTTPException(404, "User not found")
+    if _is_protected_admin(u):
+        raise HTTPException(403, "Administrator is the highest role and cannot be edited or reset.")
     pw = _temp_password()
     u.password_hash = A.hash_password(pw)
     u.locked_until, u.failed_logins = None, 0
@@ -125,12 +155,14 @@ def reset_password(uid: str, ctx: Ctx = Depends(admin_only), db: Session = Depen
         s.revoked = True
     A.audit(db, "password_reset", u.id, {})
     db.commit()
+    cloud_memory.save_user(u)
     return {"temporary_password": pw}
 
 
 # ------------------------------------------------------------------ organisations & teams
 @router.get("/orgs")
 def list_orgs(ctx: Ctx = Depends(require_official), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    cloud_memory.sync_state(db)
     return [{"id": o.id, "name": o.name, "is_demo": o.is_demo, "teams": [{"id": t.id, "name": t.name} for t in db.scalars(select(M.Team).where(M.Team.org_id == o.id))]}
             for o in db.scalars(select(M.Organisation).order_by(M.Organisation.name))]
 
@@ -142,17 +174,20 @@ class NameBody(BaseModel):
 
 @router.post("/admin/orgs")
 def create_org(body: NameBody, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
+    cloud_memory.sync_state(db)
     if db.scalar(select(M.Organisation).where(M.Organisation.name == body.name.strip())):
         raise HTTPException(409, "Organisation exists")
     o = M.Organisation(id=M.next_id(db, "ORG"), name=body.name.strip(), created_at=A.utcnow())
     db.add(o)
     A.audit(db, "org_created", o.id, {"name": o.name})
     db.commit()
+    cloud_memory.save_orgs_teams(db)
     return {"id": o.id}
 
 
 @router.post("/admin/teams")
 def create_team(body: NameBody, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
+    cloud_memory.sync_state(db)
     org = body.org_id or ctx.user.org_id
     if not org or db.get(M.Organisation, org) is None:
         raise HTTPException(400, "Choose an organisation")
@@ -160,6 +195,7 @@ def create_team(body: NameBody, ctx: Ctx = Depends(admin_only), db: Session = De
     db.add(t)
     A.audit(db, "team_created", t.id, {"name": t.name, "org": org})
     db.commit()
+    cloud_memory.save_orgs_teams(db)
     return {"id": t.id}
 
 

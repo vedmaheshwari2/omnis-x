@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from .. import auth as A, config, models as M
 from ..access import Ctx, get_ctx, require_official, require_user
 from ..db import get_db
-from ..services import pipeline
+from ..services import cloud_memory, pipeline
 
 router = APIRouter(prefix="/api")
 log = logging.getLogger("omnis.auth")
@@ -70,6 +70,7 @@ class LoginBody(BaseModel):
 
 @router.post("/auth/login")
 def login(body: LoginBody, request: Request, response: Response, db: Session = Depends(get_db)) -> dict[str, Any]:
+    cloud_memory.sync_state(db)
     u = db.scalar(select(M.User).where(M.User.email == body.email.strip().lower()))
     if u is None or not u.password_hash:
         A.verify_password(body.password, A.hash_password("timing-equaliser"))
@@ -79,6 +80,8 @@ def login(body: LoginBody, request: Request, response: Response, db: Session = D
         _fail(db, u)
     if u.status == "pending":
         raise HTTPException(403, "Your account is awaiting approval by an administrator.")
+    if u.status == "rejected":
+        raise HTTPException(403, "Your investigator account request was rejected by an administrator.")
     if u.status != "active":
         raise HTTPException(403, "This account is suspended. Contact your administrator.")
     if body.portal == "official" and u.role not in A.OFFICIAL_ROLES:
@@ -92,6 +95,7 @@ def login(body: LoginBody, request: Request, response: Response, db: Session = D
         challenge = A.create_session(db, u, ip, ua, purpose="mfa_challenge", minutes=10)
         u.failed_logins = 0
         db.commit()
+        cloud_memory.save_user(u)
         if u.mfa_enabled:
             return {"mfa_required": True, "challenge": challenge}
         return {"mfa_enroll_required": True, "challenge": challenge, "secret": u.mfa_secret, "otpauth_uri": A.otpauth_uri(u.mfa_secret, u.email)}
@@ -105,6 +109,7 @@ class MfaBody(BaseModel):
 
 @router.post("/auth/mfa")
 def mfa_verify(body: MfaBody, request: Request, response: Response, db: Session = Depends(get_db)) -> dict[str, Any]:
+    cloud_memory.sync_state(db)
     found = A.session_for(db, body.challenge, purpose="mfa_challenge")
     if not found:
         raise HTTPException(401, "Sign-in step expired. Please enter your password again.")
@@ -112,15 +117,21 @@ def mfa_verify(body: MfaBody, request: Request, response: Response, db: Session 
     _check_locked(u)
     if not A.verify_totp(u.mfa_secret, body.code):
         _fail(db, u, "Incorrect or expired authentication code.")
+    enrolled_now = False
     if not u.mfa_enabled:
         u.mfa_enabled = True
+        enrolled_now = True
         A.audit(db, "mfa_enrolled", u.id, {}, actor=u.handle)
     chal.revoked = True
-    return _start_session(db, response, request, u)
+    res = _start_session(db, response, request, u)
+    if enrolled_now:
+        cloud_memory.save_user(u)
+    return res
 
 
 @router.get("/auth/mfa/qr")
 def mfa_qr(challenge: str, db: Session = Depends(get_db)) -> Response:
+    cloud_memory.sync_state(db)
     found = A.session_for(db, challenge, purpose="mfa_challenge")
     if not found or found[1].mfa_enabled:
         raise HTTPException(404, "No enrolment in progress.")
@@ -211,13 +222,16 @@ def _validate_registration(db: Session, body: RegisterBody, conflict_detail: str
 
 @router.post("/auth/register")
 def register_citizen(body: RegisterBody, request: Request, response: Response, db: Session = Depends(get_db)) -> dict[str, Any]:
+    cloud_memory.sync_state(db)
     email, display_name = _validate_registration(db, body, "An account with this email already exists. Sign in instead.")
     u = M.User(id=f"USR-{secrets.token_hex(5)}", handle=f"citizen-{secrets.token_hex(3)}", display_name=display_name, email=email, role="citizen",
                status="active", password_hash=A.hash_password(body.password), created_at=A.utcnow())
     db.add(u)
     A.audit(db, "citizen_registered", u.id, {"method": "password"}, actor=u.handle)
     db.flush()
-    return _start_session(db, response, request, u)
+    res = _start_session(db, response, request, u)
+    cloud_memory.save_user(u)
+    return res
 
 
 class OfficialRegister(RegisterBody):
@@ -229,6 +243,7 @@ class OfficialRegister(RegisterBody):
 
 @router.post("/auth/register-official")
 def register_official(body: OfficialRegister, db: Session = Depends(get_db)) -> dict[str, Any]:
+    cloud_memory.sync_state(db)
     email, display_name = _validate_registration(db, body, "An account with this email already exists.")
     handle = re.sub(r"[^a-z0-9.]", "", email.split("@")[0])[:40] or "official"
     if db.scalar(select(M.User).where(M.User.handle == handle)):
@@ -242,8 +257,9 @@ def register_official(body: OfficialRegister, db: Session = Depends(get_db)) -> 
     if config.PRIMARY_ADMIN_EMAIL:
         admin_query = admin_query.where(M.User.email == config.PRIMARY_ADMIN_EMAIL)
     for admin in db.scalars(admin_query):
-        pipeline.notify(db, "Official account awaiting approval", f"{body.display_name} ({email}) requested {body.requested_role} access.", "warning", "/admin", user_id=admin.id)
+        pipeline.notify(db, "Official account awaiting approval", f"{display_name} ({email}) requested {body.requested_role} access.", "warning", "/admin", user_id=admin.id)
     db.commit()
+    cloud_memory.save_user(u)
     return {"status": "pending", "message": "Request received. An administrator must verify and approve your account before you can sign in. You will set up two-factor authentication at first sign-in."}
 
 
@@ -302,6 +318,7 @@ def change_password(body: PasswordChange, ctx: Ctx = Depends(require_user), db: 
     u.password_hash = A.hash_password(body.new)
     A.audit(db, "password_changed", u.id, {})
     db.commit()
+    cloud_memory.save_user(u)
     return {"ok": True}
 
 

@@ -38,21 +38,25 @@ function Users() {
   return (
     <Panel title="Users" subtitle="Pending officials appear first. Verify identity with their organisation before approving." actions={<Button size="sm" variant="primary" onClick={() => setNu({ email: '', display_name: '', role: 'investigator', team_id: teams[0]?.value || '' })}>Create user</Button>} bodyClass="p-0">
       <div className="overflow-x-auto"><table className="w-full text-[12.5px]"><thead><tr className="border-b border-line">{['User', 'Role', 'Team', 'Status', '2FA', 'Last sign-in', 'Actions'].map((h) => <th key={h} className="label text-left px-3 py-2">{h}</th>)}</tr></thead>
-        <tbody>{data!.map((u) => (
+        <tbody>{data!.map((u) => {
+          const isProtected = !!u.protected || u.role === 'admin'
+          return (
           <tr key={u.id} className="border-b border-line/50 align-top">
-            <td className="px-3 py-2"><div>{u.display_name} {u.is_demo && <Badge tone="amber">demo</Badge>}</div><div className="mono text-faint text-[11px]">{u.email}</div>{u.requested_note && <div className="text-2xs text-muted mt-0.5">{u.requested_note}</div>}</td>
-            <td className="px-3 py-2"><Select className="w-32" value={u.role} onChange={(v) => act(() => api.patch(`/admin/users/${u.id}`, { role: v }), 'Role updated')} options={['citizen', 'analyst', 'investigator', 'supervisor', 'auditor', 'admin'].map((r) => ({ value: r, label: r }))} /></td>
-            <td className="px-3 py-2">{u.role !== 'citizen' && <Select className="w-44" value={u.team_id || ''} onChange={(v) => act(() => api.patch(`/admin/users/${u.id}`, v ? { team_id: v } : { clear_team: true }), 'Team updated')} options={[{ value: '', label: '— none —' }, ...teams]} />}</td>
+            <td className="px-3 py-2"><div>{u.display_name} {u.is_demo && <Badge tone="amber">demo</Badge>} {isProtected && <Badge tone="cyan">highest</Badge>}</div><div className="mono text-faint text-[11px]">{u.email}</div>{u.requested_note && <div className="text-2xs text-muted mt-0.5">{u.requested_note}</div>}</td>
+            <td className="px-3 py-2">{isProtected ? <Badge tone="cyan">admin</Badge> : <Select className="w-32" value={u.role} onChange={(v) => act(() => api.patch(`/admin/users/${u.id}`, { role: v }), 'Role updated')} options={['citizen', 'analyst', 'investigator', 'supervisor', 'auditor'].map((r) => ({ value: r, label: r }))} />}</td>
+            <td className="px-3 py-2">{u.role !== 'citizen' && !isProtected && <Select className="w-44" value={u.team_id || ''} onChange={(v) => act(() => api.patch(`/admin/users/${u.id}`, v ? { team_id: v } : { clear_team: true }), 'Team updated')} options={[{ value: '', label: '— none —' }, ...teams]} />}</td>
             <td className="px-3 py-2"><StatusBadge status={u.status === 'active' ? 'resolved' : u.status === 'pending' ? 'open' : 'rejected'} /> <span className="text-2xs">{u.status}{u.locked ? ' · locked' : ''}</span></td>
             <td className="px-3 py-2">{u.role === 'citizen' ? '—' : u.mfa_enabled ? <Badge tone="green">on</Badge> : <Badge tone={u.is_demo ? 'gray' : 'amber'}>{u.is_demo ? 'demo-exempt' : 'not enrolled'}</Badge>}</td>
             <td className="px-3 py-2 mono text-faint">{when(u.last_login)}</td>
-            <td className="px-3 py-2"><div className="flex flex-wrap gap-1">
+            <td className="px-3 py-2">{isProtected ? <span className="text-2xs text-faint">Protected</span> : <div className="flex flex-wrap gap-1">
               {u.status !== 'active' && <Button size="sm" variant="primary" onClick={() => act(() => api.patch(`/admin/users/${u.id}`, { status: 'active' }), 'Approved')}>Approve</Button>}
+              {u.status === 'pending' && <Button size="sm" variant="danger" onClick={() => act(() => api.patch(`/admin/users/${u.id}`, { status: 'rejected' }), 'Request rejected')}>Reject</Button>}
               {u.status === 'active' && <Button size="sm" variant="danger" onClick={() => act(() => api.patch(`/admin/users/${u.id}`, { status: 'suspended' }), 'Suspended — sessions revoked')}>Suspend</Button>}
               {u.role !== 'citizen' && <Button size="sm" onClick={() => act(() => api.post(`/admin/users/${u.id}/reset-mfa`), '2FA reset — user re-enrols at next sign-in')}>Reset 2FA</Button>}
               <Button size="sm" variant="ghost" onClick={async () => { const r = await act(() => api.post(`/admin/users/${u.id}/reset-password`), 'Password reset'); if (r) setSecret({ who: u.email, pw: r.temporary_password }) }}>Reset password</Button>
-            </div></td>
-          </tr>))}</tbody></table></div>
+            </div>}</td>
+          </tr>
+        )})}</tbody></table></div>
       <Modal open={!!secret} onClose={() => setSecret(null)} title="Temporary password (shown once)">
         <p className="text-[13px] text-muted">For {secret?.who}. Share it through a secure channel; the user should change it after signing in.</p>
         <div className="mono text-[15px] bg-surface border border-cyan/40 rounded p-3 mt-3 select-all">{secret?.pw}</div>
@@ -61,7 +65,7 @@ function Users() {
         {nu && <div className="space-y-3">
           <Field label="Name"><input className="input" value={nu.display_name} onChange={(e) => setNu({ ...nu, display_name: e.target.value })} /></Field>
           <Field label="Email"><input className="input" value={nu.email} onChange={(e) => setNu({ ...nu, email: e.target.value })} /></Field>
-          <div className="grid grid-cols-2 gap-3"><Field label="Role"><Select value={nu.role} onChange={(v) => setNu({ ...nu, role: v })} options={['analyst', 'investigator', 'supervisor', 'auditor', 'admin'].map((r) => ({ value: r, label: r }))} /></Field>
+          <div className="grid grid-cols-2 gap-3"><Field label="Role"><Select value={nu.role} onChange={(v) => setNu({ ...nu, role: v })} options={['analyst', 'investigator', 'supervisor', 'auditor'].map((r) => ({ value: r, label: r }))} /></Field>
             <Field label="Team"><Select value={nu.team_id} onChange={(v) => setNu({ ...nu, team_id: v })} options={[{ value: '', label: '— none —' }, ...teams]} /></Field></div>
           <Button variant="primary" onClick={async () => { const r = await act(() => api.post('/admin/users', { ...nu, team_id: nu.team_id || null }), 'User created'); if (r) { setNu(null); setSecret({ who: r.user.email, pw: r.temporary_password }) } }}>Create</Button>
         </div>}

@@ -107,6 +107,9 @@ def _my_notifications(db: Session, ctx: Ctx) -> list[M.Notification]:
 
 @router.get("/notifications")
 def notifications(db: Session = Depends(get_db), limit: int = 30, ctx: Ctx = Depends(require_user)) -> dict[str, Any]:
+    if ctx.role == "admin":
+        from ..services import cloud_memory
+        cloud_memory.sync_state(db)
     mine = _my_notifications(db, ctx)
     rows = mine[:min(limit, 100)]
     unread = sum(1 for n_ in mine if not n_.read)
