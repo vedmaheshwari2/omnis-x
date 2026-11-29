@@ -7,7 +7,13 @@
     },
     "frontend": {
       "root": "frontend",
-      "framework": "vite"
+      "framework": "vite",
+      "rewrites": [
+        {
+          "source": "/((?!assets/|favicon\\.svg|icons\\.svg|omnis\\.svg).*)",
+          "destination": "/index.html"
+        }
+      ]
     }
   },
   "rewrites": [

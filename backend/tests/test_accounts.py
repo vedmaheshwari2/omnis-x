@@ -175,7 +175,7 @@ def test_citizen_tracking_and_evidence_request_flow(loaded):
 def test_custody_two_person_rule_and_signed_package(loaded):
     client, r = loaded
     inc = client.get("/api/incidents/INC-0003").json()
-    ev = inc["evidence"][0]["id"]
+    ev = next(x["id"] for x in inc["evidence"] if x["has_file"])
     f = client.get(f"/api/evidence/{ev}/file")
     assert f.headers["x-omnis-integrity"] == "ok"
     log = client.get("/api/incidents/INC-0003/custody").json()
