@@ -143,6 +143,15 @@ def patch_user(uid: str, body: UserPatch, bg: BackgroundTasks, ctx: Ctx = Depend
         if db.get(M.Organisation, body.org_id) is None:
             raise HTTPException(400, "Unknown organisation")
         u.org_id = body.org_id
+    if u.status == "active" and u.role in A.OFFICIAL_ROLES and not body.clear_team:
+        if not u.org_id and not body.org_id:
+            non_demo_orgs = list(db.scalars(select(M.Organisation).where(M.Organisation.is_demo.is_(False))))
+            if len(non_demo_orgs) == 1:
+                u.org_id = non_demo_orgs[0].id
+        if u.org_id and not u.team_id and not body.team_id:
+            org_teams = list(db.scalars(select(M.Team).where(M.Team.org_id == u.org_id, M.Team.is_demo.is_(False))))
+            if len(org_teams) == 1:
+                u.team_id = org_teams[0].id
     A.audit(db, "user_rejected" if body.status == "rejected" else "user_updated", u.id, changes)
     db.commit()
     bg.add_task(cloud_memory.save_user, u)

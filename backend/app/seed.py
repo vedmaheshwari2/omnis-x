@@ -102,6 +102,8 @@ def seed_accounts() -> None:
             _ensure_default_org(db)
             _seed_primary_admin(db)
             db.commit()
+            from .services.seed_cases import ensure_operational_cases
+            ensure_operational_cases(db)
             return
         org, teams = demo_org_and_teams(db)
         for handle, name, email, role, team in DEMO_USERS:
