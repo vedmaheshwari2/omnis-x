@@ -31,12 +31,12 @@ export function Panel({ title: t, subtitle, actions, children, className, bodyCl
   return (
     <section className={clsx('panel', tone === 'ai' && 'border-violet/30', tone === 'warn' && 'border-amber/30', className)}>
       {(t || actions) && (
-        <header className="flex items-start justify-between gap-3 px-4 pt-3.5 pb-2.5 border-b border-line/70">
+        <header className="flex flex-wrap items-start justify-between gap-3 px-4 pt-3.5 pb-2.5 border-b border-line/70">
           <div className="min-w-0">
             {t && <h3 className="text-[13px] font-semibold tracking-tight text-ink">{t}</h3>}
             {subtitle && <p className="text-[12px] text-muted mt-0.5">{subtitle}</p>}
           </div>
-          {actions && <div className="flex items-center gap-2 shrink-0">{actions}</div>}
+          {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
         </header>
       )}
       <div className={clsx('p-4', bodyClass)}>{children}</div>
