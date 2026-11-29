@@ -1,4 +1,4 @@
-import { FileText, Plus, Trash2 } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, FileText, Plus, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { Lines } from '../components/charts'
@@ -76,28 +76,78 @@ function Overview({ inv }: { inv: any }) {
 }
 
 function Incidents({ inv, initialSeverity }: { inv: any; initialSeverity: string }) {
+  const { bump, toast } = useApp()
   const [q, setQ] = useState('')
   const [sev, setSev] = useState(initialSeverity)
   const [src, setSrc] = useState('')
+  const [delInc, setDelInc] = useState<any>(null)
+  const [confirmId, setConfirmId] = useState('')
+  const [busyId, setBusyId] = useState<string | null>(null)
   const rows = inv.incidents.filter((i: any) => (!sev || i.severity === sev) && (!src || i.source_type === src) && (!q || `${i.id} ${i.title} ${i.claimed_org} ${i.detected_category}`.toLowerCase().includes(q.toLowerCase())))
+  const toggleClose = async (inc: any) => {
+    const next = inc.status === 'closed' ? 'analyzed' : 'closed'
+    setBusyId(inc.id)
+    try {
+      await api.patch(`/incidents/${inc.id}`, { status: next })
+      toast(next === 'closed' ? `${inc.id} closed` : `${inc.id} reopened`, 'ok')
+      bump()
+    } catch (e: any) { toast(e.message, 'error') } finally { setBusyId(null) }
+  }
   return (
-    <Panel title="Incidents" actions={<div className="flex gap-2"><input className="input py-1.5 w-56" placeholder="Filter…" value={q} onChange={(e) => setQ(e.target.value)} />
+    <Panel title="Incidents" actions={<div className="flex flex-wrap gap-2"><input className="input py-1.5 w-56" placeholder="Filter…" value={q} onChange={(e) => setQ(e.target.value)} />
       <Select className="w-36" value={sev} onChange={setSev} options={[{ value: '', label: 'Any severity' }, ...['critical', 'high', 'medium', 'low', 'informational'].map((s) => ({ value: s, label: s }))]} />
       <Select className="w-32" value={src} onChange={setSrc} options={[{ value: '', label: 'Any source' }, ...Array.from(new Set(inv.incidents.map((i: any) => i.source_type))).map((s: any) => ({ value: s, label: s }))]} /></div>} bodyClass="p-0">
       {!rows.length ? <EmptyState title="No incidents match the filters" /> : (
         <div className="overflow-x-auto"><table className="w-full text-[12.5px]">
-          <thead className="text-left text-faint"><tr className="border-b border-line">{['ID', 'Title', 'Source', 'Language', 'Assessed as', 'Severity', 'Confidence', 'Completeness', 'Links', 'Observed'].map((h) => <th key={h} className="px-3 py-2 font-medium label">{h}</th>)}</tr></thead>
+          <thead className="text-left text-faint"><tr className="border-b border-line">{['ID', 'Title', 'Status', 'Source', 'Assessed as', 'Severity', 'Confidence', 'Links', 'Observed', ...(inv.writable ? ['Actions'] : [])].map((h) => <th key={h} className="px-3 py-2 font-medium label whitespace-nowrap">{h}</th>)}</tr></thead>
           <tbody>{rows.map((i: any) => (
             <tr key={i.id} className="border-b border-line/50 hover:bg-raised/60">
-              <td className="px-3 py-2"><Link className="mono link" to={`/incidents/${i.id}`}>{i.id}</Link></td>
-              <td className="px-3 py-2 max-w-[320px] truncate">{i.title}</td>
-              <td className="px-3 py-2"><Badge>{i.source_type}</Badge></td><td className="px-3 py-2 text-muted">{i.language}</td>
+              <td className="px-3 py-2 whitespace-nowrap"><Link className="mono link" to={`/incidents/${i.id}`}>{i.id}</Link></td>
+              <td className="px-3 py-2 max-w-[280px] truncate">{i.title}</td>
+              <td className="px-3 py-2 whitespace-nowrap"><StatusBadge status={i.status} /></td>
+              <td className="px-3 py-2 whitespace-nowrap"><Badge>{i.source_type}</Badge></td>
               <td className="px-3 py-2">{label(i.detected_category)}</td><td className="px-3 py-2"><SeverityBadge level={i.severity} /></td>
-              <td className="px-3 py-2"><ConfidenceBadge level={i.confidence_level} prefix={false} /></td><td className="px-3 py-2"><CompletenessBadge level={i.completeness_level} /></td>
-              <td className="px-3 py-2 mono">{i.related_count}</td><td className="px-3 py-2 mono text-faint">{when(i.observed_at)}</td>
+              <td className="px-3 py-2"><ConfidenceBadge level={i.confidence_level} prefix={false} /></td>
+              <td className="px-3 py-2 mono">{i.related_count}</td><td className="px-3 py-2 mono text-faint whitespace-nowrap">{when(i.observed_at)}</td>
+              {inv.writable && <td className="px-3 py-2 whitespace-nowrap"><div className="flex items-center gap-1.5">
+                <Button size="sm" variant="subtle" busy={busyId === i.id} icon={<CheckCircle2 size={13} />} onClick={() => toggleClose(i)}>{i.status === 'closed' ? 'Reopen' : 'Close'}</Button>
+                <Button size="sm" variant="danger" icon={<Trash2 size={13} />} onClick={() => { setConfirmId(''); setDelInc(i) }}>Delete</Button>
+              </div></td>}
             </tr>))}</tbody>
         </table></div>
       )}
+      <Modal open={!!delInc} onClose={() => setDelInc(null)} title={`Delete incident ${delInc?.id || ''}`}>
+        {delInc && <div className="space-y-4">
+          <div className="flex items-start gap-3 rounded-lg border border-danger/40 bg-danger/10 p-3.5">
+            <AlertTriangle className="text-danger shrink-0 mt-0.5" size={18} />
+            <div className="text-[12.5px]">
+              <div className="font-semibold text-ink">Permanent deletion — cannot be undone</div>
+              <p className="text-muted mt-1">All evidence, indicators, DNA, and relationships for this incident will be permanently removed. Close it instead if you want to keep the record.</p>
+            </div>
+          </div>
+          <div className="panel-raised p-3 rounded border border-line">
+            <div className="flex items-center justify-between gap-2"><span className="mono text-cyan text-[12px]">{delInc.id}</span><StatusBadge status={delInc.status} /></div>
+            <div className="font-medium text-[13.5px] mt-1">{delInc.title}</div>
+          </div>
+          <div>
+            <div className="label mb-1.5">Type <span className="mono text-danger">{delInc.id}</span> to confirm deletion</div>
+            <input className="input mono" placeholder={delInc.id} value={confirmId} onChange={(e) => setConfirmId(e.target.value.trim())} />
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <Button variant="ghost" onClick={() => setDelInc(null)}>Cancel</Button>
+            <Button variant="danger" icon={<Trash2 size={14} />} busy={busyId === delInc.id} disabled={confirmId !== delInc.id} onClick={async () => {
+              const target = delInc
+              setBusyId(target.id)
+              try {
+                await api.del(`/incidents/${target.id}?confirm=${target.id}`)
+                setDelInc(null)
+                toast(`${target.id} deleted`, 'ok')
+                bump()
+              } catch (e: any) { toast(e.message, 'error') } finally { setBusyId(null) }
+            }}>Delete permanently</Button>
+          </div>
+        </div>}
+      </Modal>
     </Panel>
   )
 }

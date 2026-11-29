@@ -38,6 +38,17 @@ def demo_org_and_teams(db) -> tuple[M.Organisation, dict[str, M.Team]]:
     return org, teams
 
 
+def _ensure_default_org(db) -> str | None:
+    org = db.scalar(select(M.Organisation).order_by(M.Organisation.created_at))
+    if org is None:
+        org = M.Organisation(id=M.next_id(db, "ORG"), name="OMNIS Operations", is_demo=False, created_at=utcnow())
+        db.add(org)
+        db.flush()
+        db.add(M.Team(id=M.next_id(db, "TEAM"), name="Investigations Team", org_id=org.id, is_demo=False, created_at=utcnow()))
+        db.flush()
+    return org.id
+
+
 def _seed_primary_admin(db) -> None:
     if not (config.PRIMARY_ADMIN_EMAIL and config.PRIMARY_ADMIN_PASSWORD):
         return
@@ -54,7 +65,7 @@ def _seed_primary_admin(db) -> None:
             role="admin",
             is_demo=False,
             status="active",
-            org_id=default_org_id(db),
+            org_id=_ensure_default_org(db),
             password_hash=hash_password(config.PRIMARY_ADMIN_PASSWORD),
             created_at=utcnow(),
         )
@@ -67,7 +78,7 @@ def _seed_primary_admin(db) -> None:
         if not u.password_hash or not verify_password(config.PRIMARY_ADMIN_PASSWORD, u.password_hash):
             u.password_hash = hash_password(config.PRIMARY_ADMIN_PASSWORD)
         if not u.org_id:
-            u.org_id = default_org_id(db)
+            u.org_id = _ensure_default_org(db)
     # Remove any investigator approval notifications routed to other admin accounts.
     db.execute(
         delete(M.Notification).where(
@@ -83,8 +94,12 @@ def seed_accounts() -> None:
     db = SessionLocal()
     try:
         if not config.DEMO_ACCOUNTS:
-            for u in db.scalars(select(M.User).where(M.User.is_demo.is_(True))):
-                u.status = "suspended"
+            demo_ids = [u.id for u in db.scalars(select(M.User).where(M.User.is_demo.is_(True)))]
+            if demo_ids:
+                db.execute(delete(M.Session).where(M.Session.user_id.in_(demo_ids)))
+                db.execute(delete(M.Notification).where(M.Notification.user_id.in_(demo_ids)))
+                db.execute(delete(M.User).where(M.User.is_demo.is_(True)))
+            _ensure_default_org(db)
             _seed_primary_admin(db)
             db.commit()
             return

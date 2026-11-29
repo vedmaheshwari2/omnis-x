@@ -61,12 +61,59 @@ export function Landing() {
   )
 }
 
+function ForgotPassword({ email: initialEmail, onBack }: { email: string; onBack: () => void }) {
+  const [email, setEmail] = useState(initialEmail)
+  const [sent, setSent] = useState(false)
+  const [code, setCode] = useState('')
+  const [pw, setPw] = useState('')
+  const [msg, setMsg] = useState<string | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const requestCode = async () => {
+    setBusy(true); setErr(null); setMsg(null)
+    try {
+      const r = await api.post('/auth/password-reset/request', { email })
+      setSent(true)
+      setMsg(r.message || `Reset code sent to ${email}.`)
+    } catch (x: any) { setErr(x.message) } finally { setBusy(false) }
+  }
+
+  const confirmReset = async () => {
+    setBusy(true); setErr(null); setMsg(null)
+    try {
+      const r = await api.post('/auth/password-reset/confirm', { email, code, new_password: pw })
+      setMsg(r.message || 'Password updated. You can now sign in.')
+      setTimeout(onBack, 1200)
+    } catch (x: any) { setErr(x.message) } finally { setBusy(false) }
+  }
+
+  return (
+    <div className="space-y-3">
+      {err && <ErrorState error={err} />}
+      {msg && <div className="rounded border border-ok/30 bg-ok/10 px-3 py-2 text-[12.5px] text-ok">{msg}</div>}
+      <Field label="Account email"><input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} /></Field>
+      {!sent ? (
+        <Button variant="primary" busy={busy} icon={<Mail size={14} />} className="w-full justify-center" onClick={requestCode}>Send reset code to email</Button>
+      ) : (
+        <>
+          <Field label="6-digit code from email"><input className="input mono tracking-[0.3em]" inputMode="numeric" maxLength={6} value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} /></Field>
+          <Field label="New password" hint="At least 10 characters with upper- and lower-case letters and a digit."><input className="input" type="password" autoComplete="new-password" value={pw} onChange={(e) => setPw(e.target.value)} /></Field>
+          <Button variant="primary" busy={busy} disabled={code.length !== 6 || !pw} className="w-full justify-center" onClick={confirmReset}>Update password</Button>
+        </>
+      )}
+      <button type="button" className="link text-[12px]" onClick={onBack}>Back to sign-in</button>
+    </div>
+  )
+}
+
 export function OfficialLogin() {
   const { refreshMe } = useApp()
   const nav = useNavigate()
   const [email, setEmail] = useState('')
   const [pw, setPw] = useState('')
   const [step, setStep] = useState<any>(null)
+  const [forgot, setForgot] = useState(false)
   const [code, setCode] = useState('')
   const [err, setErr] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -85,13 +132,18 @@ export function OfficialLogin() {
   return (
     <Frame title="Investigator portal" subtitle="Approved officials only. Two-factor authentication is mandatory." side={<DemoAccounts portal="official" onPick={(e, p) => { setEmail(e); setPw(p); submit(e, p) }} />}>
       {err && <div className="mb-3"><ErrorState error={err} /></div>}
-      {!step ? (
+      {forgot ? (
+        <ForgotPassword email={email} onBack={() => setForgot(false)} />
+      ) : !step ? (
         <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); submit() }}>
           <Field label="Official email"><input className="input" type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} /></Field>
           <Field label="Password"><input className="input" type="password" autoComplete="current-password" value={pw} onChange={(e) => setPw(e.target.value)} /></Field>
           <Button type="submit" variant="primary" busy={busy} icon={<KeyRound size={14} />} className="w-full justify-center">Continue</Button>
+          <div className="flex items-center justify-between text-[12px]">
+            <button type="button" className="link" onClick={() => setForgot(true)}>Forgot password?</button>
+            <Link className="link" to="/register/official">Request access</Link>
+          </div>
           <p className="text-2xs text-faint">5 failed attempts lock the account for 15 minutes. Sessions expire after 8 hours.</p>
-          <p className="text-[12.5px]">No account? <Link className="link" to="/register/official">Request access</Link> — an administrator must approve it.</p>
         </form>
       ) : (
         <div className="space-y-3">
@@ -113,7 +165,7 @@ export function OfficialLogin() {
 export function CitizenLogin() {
   const { refreshMe } = useApp()
   const nav = useNavigate()
-  const [mode, setMode] = useState<'password' | 'code'>('password')
+  const [mode, setMode] = useState<'password' | 'code' | 'forgot'>('password')
   const [email, setEmail] = useState('')
   const [pw, setPw] = useState('')
   const [sent, setSent] = useState<any>(null)
@@ -125,22 +177,28 @@ export function CitizenLogin() {
   return (
     <Frame title="Sign in to report and track" subtitle="Track the status of your reports and reply when an investigator asks for more information." side={<DemoAccounts portal="citizen" onPick={(e, p) => { setEmail(e); setPw(p); setMode('password') }} />}>
       {err && <div className="mb-3"><ErrorState error={err} /></div>}
-      <div className="flex gap-1 mb-4">{(['password', 'code'] as const).map((m) => <button key={m} onClick={() => setMode(m)} className={`flex-1 rounded border px-2 py-1.5 text-[12.5px] ${mode === m ? 'border-cyan/50 bg-cyan/10' : 'border-line text-muted'}`}>{m === 'password' ? 'Password' : 'Email me a code'}</button>)}</div>
-      <Field label="Email"><input className="input" type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} /></Field>
-      {mode === 'password' ? (
-        <form className="space-y-3 mt-3" onSubmit={(e) => { e.preventDefault(); run(async () => { await api.post('/auth/login', { email, password: pw, portal: 'citizen' }); await done() }) }}>
-          <Field label="Password"><input className="input" type="password" autoComplete="current-password" value={pw} onChange={(e) => setPw(e.target.value)} /></Field>
-          <Button type="submit" variant="primary" busy={busy} className="w-full justify-center">Sign in</Button>
-        </form>
-      ) : !sent ? (
-        <Button className="mt-3 w-full justify-center" variant="primary" busy={busy} icon={<Mail size={14} />} onClick={() => run(async () => setSent(await api.post('/auth/otp/request', { email })))}>Send me a one-time code</Button>
+      {mode === 'forgot' ? (
+        <ForgotPassword email={email} onBack={() => setMode('password')} />
       ) : (
-        <div className="space-y-3 mt-3">
-          <p className="text-[12.5px] text-muted">{sent.note}</p>
-          {sent.demo_code && <div className="text-[12.5px]"><Badge tone="amber">DEMO</Badge> Your code: <span className="mono text-amber">{sent.demo_code}</span></div>}
-          <Field label="6-digit code"><input className="input mono tracking-[0.3em]" inputMode="numeric" maxLength={6} value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} /></Field>
-          <Button variant="primary" busy={busy} disabled={code.length !== 6} className="w-full justify-center" onClick={() => run(async () => { await api.post('/auth/otp/verify', { email, code }); await done() })}>Sign in</Button>
-        </div>
+        <>
+          <div className="flex gap-1 mb-4">{(['password', 'code'] as const).map((m) => <button key={m} onClick={() => setMode(m)} className={`flex-1 rounded border px-2 py-1.5 text-[12.5px] ${mode === m ? 'border-cyan/50 bg-cyan/10' : 'border-line text-muted'}`}>{m === 'password' ? 'Password' : 'Email me a code'}</button>)}</div>
+          <Field label="Email"><input className="input" type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} /></Field>
+          {mode === 'password' ? (
+            <form className="space-y-3 mt-3" onSubmit={(e) => { e.preventDefault(); run(async () => { await api.post('/auth/login', { email, password: pw, portal: 'citizen' }); await done() }) }}>
+              <Field label="Password"><input className="input" type="password" autoComplete="current-password" value={pw} onChange={(e) => setPw(e.target.value)} /></Field>
+              <Button type="submit" variant="primary" busy={busy} className="w-full justify-center">Sign in</Button>
+              <div><button type="button" className="link text-[12px]" onClick={() => setMode('forgot')}>Forgot password?</button></div>
+            </form>
+          ) : !sent ? (
+            <Button className="mt-3 w-full justify-center" variant="primary" busy={busy} icon={<Mail size={14} />} onClick={() => run(async () => setSent(await api.post('/auth/otp/request', { email })))}>Send me a one-time code</Button>
+          ) : (
+            <div className="space-y-3 mt-3">
+              <p className="text-[12.5px] text-muted">{sent.note}</p>
+              <Field label="6-digit code"><input className="input mono tracking-[0.3em]" inputMode="numeric" maxLength={6} value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} /></Field>
+              <Button variant="primary" busy={busy} disabled={code.length !== 6} className="w-full justify-center" onClick={() => run(async () => { await api.post('/auth/otp/verify', { email, code }); await done() })}>Sign in</Button>
+            </div>
+          )}
+        </>
       )}
       <p className="text-[12.5px] mt-4">New here? <Link className="link" to="/register">Create an account</Link> · or <Link className="link" to="/report">report anonymously</Link> without one.</p>
       <p className="text-[12.5px] mt-1 text-faint">Officials: use the <Link className="link" to="/login/official">investigator portal</Link>.</p>

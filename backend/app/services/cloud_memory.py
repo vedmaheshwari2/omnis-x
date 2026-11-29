@@ -22,6 +22,8 @@ log = logging.getLogger("omnis.cloud_memory")
 _sync_lock = threading.Lock()
 _user_etags: dict[str, str] = {}
 _orgs_etag: str | None = None
+_last_sync_at: float = 0.0
+_known_urls: dict[str, str] = {}
 
 
 def enabled() -> bool:
@@ -34,7 +36,8 @@ def _blob_client():
 
 
 def _put_versioned_json(prefix: str, payload: Any) -> None:
-    """Write a brand-new uncached blob under `<prefix>/<ts>-<rand>.json` and remove older blobs under `<prefix>/`."""
+    """Write a brand-new uncached blob under `<prefix>/<ts>-<rand>.json` and prune the prior blob."""
+    global _last_sync_at
     blob = _blob_client()
     ts = int(time.time() * 1000)
     pathname = f"{prefix}/{ts:015d}-{secrets.token_hex(4)}.json"
@@ -48,14 +51,14 @@ def _put_versioned_json(prefix: str, payload: Any) -> None:
         allow_overwrite=False,
         cache_control_max_age=0,
     )
-    # Clean up previous versions for this prefix (including any legacy `<prefix>.json`).
-    stale_urls: list[str] = []
-    for item in blob.query_blobs(prefix=f"{prefix}/"):
-        if item.pathname != uploaded.pathname:
-            stale_urls.append(item.url)
-    for item in blob.query_blobs(prefix=f"{prefix}.json"):
-        if item.pathname == f"{prefix}.json":
-            stale_urls.append(item.url)
+    prev_url = _known_urls.get(prefix)
+    _known_urls[prefix] = uploaded.url
+    _last_sync_at = 0.0  # ensure next read picks up fresh etag if needed
+    stale_urls: list[str] = [prev_url] if prev_url and prev_url != uploaded.url else []
+    if not stale_urls:
+        for item in blob.query_blobs(prefix=f"{prefix}/"):
+            if item.pathname != uploaded.pathname:
+                stale_urls.append(item.url)
     if stale_urls:
         try:
             blob.delete_blob(stale_urls)
@@ -188,17 +191,20 @@ def _latest_user_items(items: list[Any]) -> list[Any]:
     return list(by_uid.values())
 
 
-def sync_state(db: Session) -> None:
+def sync_state(db: Session, *, force: bool = True) -> None:
     """Pull updated organisations, teams, and user/approval records from Vercel Blob into the local DB."""
-    global _orgs_etag
+    global _orgs_etag, _last_sync_at
     if not enabled():
         return
-    blob = _blob_client()
     with _sync_lock:
+        if not force and (time.monotonic() - _last_sync_at) < 2.0:
+            return
+        blob = _blob_client()
         try:
             org_items = [i for i in blob.query_blobs(prefix="state/orgs_teams") if i.pathname.endswith(".json")]
             if org_items:
                 item = max(org_items, key=lambda i: i.pathname)
+                _known_urls["state/orgs_teams"] = item.url
                 if item.etag != _orgs_etag:
                     data = _fetch_json(item)
                     for o in data.get("orgs", []):
@@ -216,8 +222,9 @@ def sync_state(db: Session) -> None:
                 if _user_etags.get(item.pathname) == item.etag:
                     continue
                 rec = _fetch_json(item)
+                _known_urls[f"state/users/{rec.get('id')}"] = item.url
                 email = (rec.get("email") or "").strip().lower()
-                if not email or (config.PRIMARY_ADMIN_EMAIL and email == config.PRIMARY_ADMIN_EMAIL):
+                if not email or (config.PRIMARY_ADMIN_EMAIL and email == config.PRIMARY_ADMIN_EMAIL) or (rec.get("is_demo") and not config.DEMO_ACCOUNTS):
                     _user_etags[item.pathname] = item.etag
                     continue
                 u = db.get(M.User, rec["id"]) or db.scalar(select(M.User).where(M.User.email == email))
@@ -256,6 +263,7 @@ def sync_state(db: Session) -> None:
 
             _reconcile_approval_notifications(db)
             db.commit()
+            _last_sync_at = time.monotonic()
         except Exception:
             db.rollback()
             log.exception("Failed to sync state from Vercel Blob")

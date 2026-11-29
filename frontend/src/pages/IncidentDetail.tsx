@@ -1,8 +1,8 @@
-import { Bot, FileUp, Trash2 } from 'lucide-react'
+import { AlertTriangle, Bot, CheckCircle2, FileUp, RotateCcw, Trash2 } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { Lines } from '../components/charts'
-import { Badge, Button, ConfidenceBadge, Confirm, DemoBadge, ErrorState, FindingList, KindTag, Loading, PageHeader, Panel, RefChip, Select, StatusBadge, Tabs, Triad } from '../components/ui'
+import { Badge, Button, ConfidenceBadge, DemoBadge, ErrorState, FindingList, KindTag, Loading, Modal, PageHeader, Panel, RefChip, Select, StatusBadge, Tabs, Triad } from '../components/ui'
 import { api } from '../lib/api'
 import { label, when } from '../lib/format'
 import { useApi } from '../lib/hooks'
@@ -17,7 +17,10 @@ export default function IncidentDetail() {
   const { bump, toast, setAssistantOpen } = useApp()
   const [tab, setTab] = useState('assessment')
   const [del, setDel] = useState(false)
+  const [confirmId, setConfirmId] = useState('')
+  const [delBusy, setDelBusy] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [closing, setClosing] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
   const nav = useNavigate()
   if (loading && !i) return <Loading rows={6} />
@@ -36,6 +39,14 @@ export default function IncidentDetail() {
       bump()
     } catch (e: any) { toast(e.message, 'error') } finally { setBusy(false) }
   }
+  const setStatus = async (s: string) => {
+    setClosing(true)
+    try {
+      await api.patch(`/incidents/${i.id}`, { status: s })
+      toast(s === 'closed' ? `${i.id} closed` : `${i.id} marked ${label(s)}`, 'ok')
+      bump()
+    } catch (e: any) { toast(e.message, 'error') } finally { setClosing(false) }
+  }
   const hist = (i.confidence_history || []).map((h: any) => ({ at: when(h.at), score: Math.round(h.score * 100) }))
   return (
     <>
@@ -45,8 +56,13 @@ export default function IncidentDetail() {
           <Button variant="ai" icon={<Bot size={14} />} onClick={() => setAssistantOpen(true)}>Ask about {i.id}</Button>
           {i.writable && <><Button icon={<FileUp size={14} />} busy={busy} onClick={() => fileRef.current?.click()}>Add evidence</Button>
           <input ref={fileRef} type="file" multiple hidden accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.eml,.txt" onChange={(e) => addEvidence(e.target.files)} />
-          <Select className="w-36" value={i.status} onChange={async (s) => { await api.patch(`/incidents/${i.id}`, { status: s }); bump() }} options={['analyzed', 'under_review', 'closed'].map((s) => ({ value: s, label: label(s) }))} />
-          <Button variant="danger" icon={<Trash2 size={14} />} onClick={() => setDel(true)}>Delete</Button></>}
+          <Select className="w-36" value={i.status} onChange={setStatus} options={['analyzed', 'under_review', 'closed'].map((s) => ({ value: s, label: label(s) }))} />
+          {i.status !== 'closed' ? (
+            <Button variant="subtle" busy={closing} icon={<CheckCircle2 size={14} />} onClick={() => setStatus('closed')}>Close incident</Button>
+          ) : (
+            <Button variant="subtle" busy={closing} icon={<RotateCcw size={14} />} onClick={() => setStatus('analyzed')}>Reopen</Button>
+          )}
+          <Button variant="danger" icon={<Trash2 size={14} />} onClick={() => { setConfirmId(''); setDel(true) }}>Delete</Button></>}
           {!i.writable && <Badge tone="amber">read-only access</Badge>}
         </>} />
       <Triad severity={i.severity} confidence={i.confidence_level} completeness={i.completeness_level} explain={{ severity: i.analysis.severity?.drivers?.[0], confidence: c?.conclusion, completeness: `${Math.round(i.completeness_score * 100)}% of applicable checks performed` }} />
@@ -122,8 +138,42 @@ export default function IncidentDetail() {
           </Panel>
         </div>
       )}
-      <Confirm open={del} onClose={() => setDel(false)} title={`Delete ${i.id}?`} typed={i.id} confirmText="Delete incident" body="Its evidence, indicators, DNA, relationships, hypotheses and gaps will be removed and remaining incidents re-evaluated. This cannot be undone."
-        onConfirm={async () => { await api.del(`/incidents/${i.id}?confirm=${i.id}`); bump(); toast(`${i.id} deleted`); nav('/lab') }} />
+      <Modal open={del} onClose={() => setDel(false)} title={`Delete incident ${i.id}`}>
+        <div className="space-y-4">
+          <div className="flex items-start gap-3 rounded-lg border border-danger/40 bg-danger/10 p-3.5">
+            <AlertTriangle className="text-danger shrink-0 mt-0.5" size={18} />
+            <div className="text-[12.5px]">
+              <div className="font-semibold text-ink">Permanent deletion — cannot be undone</div>
+              <p className="text-muted mt-1">Consider closing the incident instead if you only want to mark it resolved while preserving its audit trail.</p>
+            </div>
+          </div>
+          <div className="panel-raised p-3 rounded border border-line space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="mono text-cyan text-[12px]">{i.id}</span>
+              <StatusBadge status={i.status} />
+            </div>
+            <div className="font-medium text-[13.5px]">{i.title}</div>
+            <div className="text-2xs text-faint">{i.evidence.length} evidence item(s) · {i.indicators.length} indicator(s) · {i.relationships.length} relationship(s) will be removed and the investigation re-evaluated.</div>
+          </div>
+          <div>
+            <div className="label mb-1.5">Type <span className="mono text-danger">{i.id}</span> to confirm deletion</div>
+            <input className="input mono" placeholder={i.id} value={confirmId} onChange={(e) => setConfirmId(e.target.value.trim())} />
+          </div>
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <Button variant="ghost" onClick={() => setDel(false)}>Cancel</Button>
+            {i.status !== 'closed' && <Button variant="subtle" icon={<CheckCircle2 size={14} />} onClick={async () => { setDel(false); await setStatus('closed') }}>Close instead</Button>}
+            <Button variant="danger" icon={<Trash2 size={14} />} busy={delBusy} disabled={confirmId !== i.id} onClick={async () => {
+              setDelBusy(true)
+              try {
+                await api.del(`/incidents/${i.id}?confirm=${i.id}`)
+                bump()
+                toast(`${i.id} deleted`, 'ok')
+                nav(`/lab?inv=${i.investigation_id || ''}`)
+              } catch (e: any) { toast(e.message, 'error') } finally { setDelBusy(false) }
+            }}>Delete permanently</Button>
+          </div>
+        </div>
+      </Modal>
       {i.is_synthetic && <div className="mt-4"><DemoBadge text="SYNTHETIC SAMPLE INCIDENT" /></div>}
     </>
   )

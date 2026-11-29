@@ -49,8 +49,8 @@ EMAIL_FROM = os.getenv("OMNIS_EMAIL_FROM", "OMNIS X <onboarding@resend.dev>")
 VIRUSTOTAL_API_KEY = os.getenv("OMNIS_VIRUSTOTAL_API_KEY", "")
 SAFE_BROWSING_API_KEY = os.getenv("OMNIS_SAFE_BROWSING_API_KEY", "")
 
-# Accounts. Demo accounts (one per role, password Omnis@123, no 2FA) are seeded unless OMNIS_DEMO_ACCOUNTS=0.
-DEMO_ACCOUNTS = os.getenv("OMNIS_DEMO_ACCOUNTS", "1") != "0"
+# Accounts. Demo accounts are disabled in production (Vercel) unless explicitly enabled with OMNIS_DEMO_ACCOUNTS=1.
+DEMO_ACCOUNTS = os.getenv("OMNIS_DEMO_ACCOUNTS", "0" if _ON_VERCEL else "1") != "0"
 DEMO_PASSWORD = "Omnis@123"
 PRIMARY_ADMIN_EMAIL = os.getenv("OMNIS_PRIMARY_ADMIN_EMAIL", "").strip().lower()
 PRIMARY_ADMIN_PASSWORD = os.getenv("OMNIS_PRIMARY_ADMIN_PASSWORD", "")

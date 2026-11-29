@@ -3,10 +3,10 @@ cross-organisation sharing and the audit log."""
 from __future__ import annotations
 
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
@@ -52,7 +52,7 @@ class NewUser(BaseModel):
 
 
 @router.post("/admin/users")
-def create_user(body: NewUser, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
+def create_user(body: NewUser, bg: BackgroundTasks, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
     cloud_memory.sync_state(db)
     if body.role == "admin":
         raise HTTPException(403, "Administrator is the highest role and cannot be created or assigned here.")
@@ -66,11 +66,27 @@ def create_user(body: NewUser, ctx: Ctx = Depends(admin_only), db: Session = Dep
     u = M.User(id=f"USR-{secrets.token_hex(5)}", handle=handle, display_name=body.display_name, email=email, role=body.role, status="active",
                team_id=body.team_id, org_id=body.org_id or ctx.user.org_id, password_hash=A.hash_password(pw), created_at=A.utcnow())
     db.add(u)
+    email_sent = False
+    if mailer.configured():
+        code = f"{secrets.randbelow(10 ** 6):06d}"
+        db.add(M.LoginCode(email=f"reset:{email}", code_hash=A._hash(code), expires_at=A.utcnow() + timedelta(minutes=15)))
+        email_sent = True
     A.audit(db, "user_created", u.id, {"role": body.role})
     db.commit()
-    cloud_memory.save_user(u)
-    return {"user": A.user_public(u, db), "temporary_password": pw,
-            "note": "Share this temporary password securely; it is shown once. Officials set up two-factor authentication at first sign-in."}
+    bg.add_task(cloud_memory.save_user, u)
+    if email_sent:
+        bg.add_task(
+            mailer.send_email,
+            email,
+            "OMNIS X: Set your account password",
+            f"An administrator created an OMNIS X account for {email} (role: {body.role}).\n\nUse code {code} on 'Forgot password' within 15 minutes to set your password and complete two-factor authentication setup.",
+        )
+        return {"user": A.user_public(u, db), "email_sent": True, "note": f"A password setup code was sent to {email}."}
+    if config.DEMO_ACCOUNTS:
+        return {"user": A.user_public(u, db), "temporary_password": pw,
+                "note": "Share this temporary password securely; it is shown once. Officials set up two-factor authentication at first sign-in."}
+    return {"user": A.user_public(u, db), "email_sent": False,
+            "note": "User created. Configure OMNIS_RESEND_API_KEY or OMNIS_SMTP_HOST so they can request a password code via email."}
 
 
 class UserPatch(BaseModel):
@@ -83,9 +99,11 @@ class UserPatch(BaseModel):
 
 
 @router.patch("/admin/users/{uid}")
-def patch_user(uid: str, body: UserPatch, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
-    cloud_memory.sync_state(db)
+def patch_user(uid: str, body: UserPatch, bg: BackgroundTasks, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
     u = db.get(M.User, uid)
+    if u is None:
+        cloud_memory.sync_state(db)
+        u = db.get(M.User, uid)
     if u is None:
         raise HTTPException(404, "User not found")
     if _is_protected_admin(u):
@@ -127,28 +145,35 @@ def patch_user(uid: str, body: UserPatch, ctx: Ctx = Depends(admin_only), db: Se
         u.org_id = body.org_id
     A.audit(db, "user_rejected" if body.status == "rejected" else "user_updated", u.id, changes)
     db.commit()
-    cloud_memory.save_user(u)
+    bg.add_task(cloud_memory.save_user, u)
     if prev_status != u.status:
         if u.status == "active":
-            mailer.send_email(
+            bg.add_task(
+                mailer.send_email,
                 u.email,
                 "OMNIS X: Your investigator account was approved",
                 "Your OMNIS X investigator account has been approved. Sign in at /login/official to set up two-factor authentication.",
             )
         elif u.status == "rejected":
             why = f"\nReason: {body.reason.strip()}" if body.reason and body.reason.strip() else ""
-            mailer.send_email(
+            bg.add_task(
+                mailer.send_email,
                 u.email,
                 "OMNIS X: Investigator account request rejected",
                 f"Your OMNIS X investigator account request was not approved.{why}",
             )
-    return A.user_public(u, db)
+    out = A.user_public(u, db)
+    out["requested_note"] = u.requested_note
+    out["protected"] = _is_protected_admin(u)
+    return out
 
 
 @router.delete("/admin/users/{uid}")
-def delete_user(uid: str, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
-    cloud_memory.sync_state(db)
+def delete_user(uid: str, bg: BackgroundTasks, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
     u = db.get(M.User, uid)
+    if u is None:
+        cloud_memory.sync_state(db)
+        u = db.get(M.User, uid)
     if u is None:
         raise HTTPException(404, "User not found")
     if _is_protected_admin(u):
@@ -186,21 +211,30 @@ def reset_mfa(uid: str, ctx: Ctx = Depends(admin_only), db: Session = Depends(ge
 
 @router.post("/admin/users/{uid}/reset-password")
 def reset_password(uid: str, ctx: Ctx = Depends(admin_only), db: Session = Depends(get_db)) -> dict[str, Any]:
-    cloud_memory.sync_state(db)
     u = db.get(M.User, uid)
+    if u is None:
+        cloud_memory.sync_state(db)
+        u = db.get(M.User, uid)
     if u is None:
         raise HTTPException(404, "User not found")
     if _is_protected_admin(u):
         raise HTTPException(403, "Administrator is the highest role and cannot be edited or reset.")
-    pw = _temp_password()
-    u.password_hash = A.hash_password(pw)
+    if not mailer.configured():
+        raise HTTPException(503, "Email service is not configured. Set OMNIS_RESEND_API_KEY or OMNIS_SMTP_HOST to send password reset codes.")
+    code = f"{secrets.randbelow(10 ** 6):06d}"
+    db.add(M.LoginCode(email=f"reset:{u.email}", code_hash=A._hash(code), expires_at=A.utcnow() + timedelta(minutes=15)))
     u.locked_until, u.failed_logins = None, 0
     for s in db.scalars(select(M.Session).where(M.Session.user_id == u.id)):
         s.revoked = True
-    A.audit(db, "password_reset", u.id, {})
+    A.audit(db, "password_reset", u.id, {"sent_to": u.email})
     db.commit()
-    cloud_memory.save_user(u)
-    return {"temporary_password": pw}
+    if not mailer.send_email(
+        u.email,
+        "OMNIS X: Password reset verification code",
+        f"An administrator initiated a password reset for your OMNIS X account.\n\nYour 6-digit password reset code is: {code}\n\nUse 'Forgot password' on the sign-in page within 15 minutes to set a new password.",
+    ):
+        raise HTTPException(503, f"Could not send password reset code to {u.email}.")
+    return {"sent": True, "email": u.email, "note": f"A 6-digit password reset code was sent to {u.email}."}
 
 
 # ------------------------------------------------------------------ organisations & teams

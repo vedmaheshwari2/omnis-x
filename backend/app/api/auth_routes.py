@@ -8,7 +8,7 @@ import secrets
 from datetime import timedelta
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -135,18 +135,25 @@ def mfa_qr(challenge: str, db: Session = Depends(get_db)) -> Response:
     found = A.session_for(db, challenge, purpose="mfa_challenge")
     if not found or found[1].mfa_enabled:
         raise HTTPException(404, "No enrolment in progress.")
+    import io
+    uri = A.otpauth_uri(found[1].mfa_secret, found[1].email)
     try:
-        import cv2
-        import numpy as np  # noqa: F401
-        from PIL import Image
-        import io
-        qr = cv2.QRCodeEncoder.create().encode(A.otpauth_uri(found[1].mfa_secret, found[1].email))
-        img = Image.fromarray(cv2.resize(qr, (qr.shape[1] * 8, qr.shape[0] * 8), interpolation=cv2.INTER_NEAREST))
+        import segno
         buf = io.BytesIO()
-        img.save(buf, format="PNG")
+        segno.make(uri).save(buf, kind="png", scale=7, border=2)
         return Response(buf.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"})
     except Exception:
-        raise HTTPException(404, "QR rendering unavailable (OpenCV not installed) — enter the secret manually.")
+        try:
+            import cv2
+            import numpy as np  # noqa: F401
+            from PIL import Image
+            qr = cv2.QRCodeEncoder.create().encode(uri)
+            img = Image.fromarray(cv2.resize(qr, (qr.shape[1] * 8, qr.shape[0] * 8), interpolation=cv2.INTER_NEAREST))
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            return Response(buf.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"})
+        except Exception:
+            raise HTTPException(404, "QR rendering unavailable — enter the secret manually.")
 
 
 # ------------------------------------------------------------------ email one-time code (citizens)
@@ -159,18 +166,23 @@ def otp_request(body: OtpRequest, db: Session = Depends(get_db)) -> dict[str, An
     email = body.email.strip().lower()
     if not EMAIL_RE.match(email):
         raise HTTPException(400, "Enter a valid email address.")
+    if not config.DEMO_ACCOUNTS and not mailer.configured():
+        raise HTTPException(503, "Email service is not configured. Configure OMNIS_RESEND_API_KEY or OMNIS_SMTP_HOST to send verification codes.")
     code = f"{secrets.randbelow(10 ** 6):06d}"
     db.add(M.LoginCode(email=email, code_hash=A._hash(code), expires_at=A.utcnow() + timedelta(minutes=10)))
     db.commit()
-    log.warning("OMNIS X one-time sign-in code for %s: %s (valid 10 minutes)", email, code)
-    print(f"[OMNIS X] One-time sign-in code for {email}: {code}", flush=True)
     emailed = mailer.send_email(
         email,
         "Your OMNIS X sign-in code",
         f"Your OMNIS X one-time sign-in code is: {code}\n\nThis code expires in 10 minutes.",
     )
+    if not emailed:
+        if not config.DEMO_ACCOUNTS:
+            raise HTTPException(503, "Could not send verification email. Check your email configuration.")
+        log.warning("OMNIS X one-time sign-in code for %s: %s (valid 10 minutes)", email, code)
+        print(f"[OMNIS X] One-time sign-in code for {email}: {code}", flush=True)
     note = (
-        "A one-time code was sent to your email." if emailed
+        f"A 6-digit verification code was sent to {email}." if emailed
         else "No email service is configured: the code is printed in the server log." + (" Demo mode shows it here." if config.DEMO_ACCOUNTS else "")
     )
     return {"sent": True, "email_sent": emailed, "demo_code": code if config.DEMO_ACCOUNTS else None, "note": note}
@@ -250,7 +262,7 @@ class OfficialRegister(RegisterBody):
 
 
 @router.post("/auth/register-official")
-def register_official(body: OfficialRegister, db: Session = Depends(get_db)) -> dict[str, Any]:
+def register_official(body: OfficialRegister, bg: BackgroundTasks, db: Session = Depends(get_db)) -> dict[str, Any]:
     cloud_memory.sync_state(db)
     email, display_name = _validate_registration(db, body, "An account with this email already exists.")
     handle = re.sub(r"[^a-z0-9.]", "", email.split("@")[0])[:40] or "official"
@@ -266,7 +278,8 @@ def register_official(body: OfficialRegister, db: Session = Depends(get_db)) -> 
         admin_query = admin_query.where(M.User.email == config.PRIMARY_ADMIN_EMAIL)
     for admin in db.scalars(admin_query):
         pipeline.notify(db, "Official account awaiting approval", f"{display_name} ({email}) requested {body.requested_role} access.", "warning", "/admin", user_id=admin.id)
-        mailer.send_email(
+        bg.add_task(
+            mailer.send_email,
             admin.email,
             "OMNIS X: New investigator approval request",
             f"{display_name} ({email}) requested {body.requested_role} access.\nOrganisation: {body.organisation or '—'}\nBadge/ID: {body.badge_or_employee_id or '—'}\n\nReview and approve or reject in the Admin Console (/admin).",
@@ -274,6 +287,66 @@ def register_official(body: OfficialRegister, db: Session = Depends(get_db)) -> 
     db.commit()
     cloud_memory.save_user(u)
     return {"status": "pending", "message": "Request received. An administrator must verify and approve your account before you can sign in. You will set up two-factor authentication at first sign-in."}
+
+
+class PasswordResetRequest(BaseModel):
+    email: str = Field(..., max_length=200)
+
+
+class PasswordResetConfirm(BaseModel):
+    email: str = Field(..., max_length=200)
+    code: str = Field(..., max_length=12)
+    new_password: str = Field(..., max_length=200)
+
+
+@router.post("/auth/password-reset/request")
+def password_reset_request(body: PasswordResetRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    email = body.email.strip().lower()
+    if not EMAIL_RE.match(email):
+        raise HTTPException(400, "Enter a valid email address.")
+    if not mailer.configured():
+        raise HTTPException(503, "Email service is not configured. Configure OMNIS_RESEND_API_KEY or OMNIS_SMTP_HOST to send password reset codes.")
+    cloud_memory.sync_state(db)
+    u = db.scalar(select(M.User).where(M.User.email == email, M.User.status == "active"))
+    if u is not None:
+        code = f"{secrets.randbelow(10 ** 6):06d}"
+        db.add(M.LoginCode(email=f"reset:{email}", code_hash=A._hash(code), expires_at=A.utcnow() + timedelta(minutes=15)))
+        A.audit(db, "password_reset_requested", u.id, {"via": "email"}, actor=u.handle)
+        db.commit()
+        if not mailer.send_email(
+            email,
+            "OMNIS X: Password reset verification code",
+            f"Your OMNIS X password reset code is: {code}\n\nThis code expires in 15 minutes. If you did not request a reset, you can ignore this email.",
+        ):
+            raise HTTPException(503, "Could not deliver password reset email. Check email provider configuration.")
+    return {"sent": True, "message": f"If an active account exists for {email}, a 6-digit password reset code has been sent."}
+
+
+@router.post("/auth/password-reset/confirm")
+def password_reset_confirm(body: PasswordResetConfirm, db: Session = Depends(get_db)) -> dict[str, Any]:
+    email = body.email.strip().lower()
+    if (p := A.password_problems(body.new_password)):
+        raise HTTPException(400, p)
+    cloud_memory.sync_state(db)
+    row = db.scalar(select(M.LoginCode).where(M.LoginCode.email == f"reset:{email}", M.LoginCode.used.is_(False)).order_by(M.LoginCode.id.desc()))
+    if row is None or row.expires_at < A.utcnow() or row.attempts >= 5:
+        raise HTTPException(401, "Reset code expired or not found. Request a new code.")
+    row.attempts += 1
+    if A._hash(body.code.strip()) != row.code_hash:
+        db.commit()
+        raise HTTPException(401, "Incorrect reset code.")
+    u = db.scalar(select(M.User).where(M.User.email == email))
+    if u is None or u.status != "active":
+        raise HTTPException(403, "Account is not active.")
+    row.used = True
+    u.password_hash = A.hash_password(body.new_password)
+    u.locked_until, u.failed_logins = None, 0
+    for s in db.scalars(select(M.Session).where(M.Session.user_id == u.id, M.Session.revoked.is_(False))):
+        s.revoked = True
+    A.audit(db, "password_reset_completed", u.id, {}, actor=u.handle)
+    db.commit()
+    cloud_memory.save_user(u)
+    return {"ok": True, "message": "Password updated. You can now sign in with your new password."}
 
 
 # ------------------------------------------------------------------ session management
@@ -286,7 +359,7 @@ def me(request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
     data = A.user_public(u, db)
     is_approver = u.role == "admin" and (not config.PRIMARY_ADMIN_EMAIL or u.email.lower() == config.PRIMARY_ADMIN_EMAIL)
     if is_approver:
-        cloud_memory.sync_state(db)
+        cloud_memory.sync_state(db, force=False)
         data["pending_approvals"] = sum(1 for _ in db.scalars(select(M.User.id).where(M.User.status == "pending")))
     return {"user": data, "demo_accounts": config.DEMO_ACCOUNTS}
 

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Badge, Button, ErrorState, Field, Loading, Modal, PageHeader, Panel, Select, StatusBadge, Tabs } from '../components/ui'
 import { api } from '../lib/api'
 import { when } from '../lib/format'
@@ -29,77 +29,124 @@ function Users() {
   const { data, error, loading, reload } = useApi<any[]>('/admin/users')
   const { data: orgs } = useApi<any[]>('/orgs')
   const { toast, refreshMe } = useApp()
-  const [secret, setSecret] = useState<any>(null)
+  const [users, setUsers] = useState<any[]>([])
+  const [busyId, setBusyId] = useState<string | null>(null)
   const [nu, setNu] = useState<any>(null)
   const [rejecting, setRejecting] = useState<{ id: string; email: string; name: string } | null>(null)
   const [rejectReason, setRejectReason] = useState('')
   const [filter, setFilter] = useState<'all' | 'pending' | 'active' | 'rejected' | 'suspended'>('all')
+  useEffect(() => { if (data) setUsers(data) }, [data])
+
   const teams = (orgs || []).flatMap((o) => o.teams.map((t: any) => ({ value: t.id, label: `${t.name} · ${o.name}` })))
-  const act = async (fn: () => Promise<any>, msg: string) => { try { const r = await fn(); toast(msg, 'ok'); reload(); refreshMe(); return r } catch (e: any) { toast(e.message, 'error') } }
+
+  const act = async (uid: string | null, fn: () => Promise<any>, msg: string, optimistic?: (prev: any[]) => any[]) => {
+    setBusyId(uid || 'new')
+    try {
+      const r = await fn()
+      if (optimistic) setUsers(optimistic)
+      toast(typeof msg === 'string' ? msg : 'Updated', 'ok')
+      reload()
+      refreshMe()
+      return r
+    } catch (e: any) {
+      toast(e.message, 'error')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
   if (loading && !data) return <Loading rows={5} />
   if (error) return <ErrorState error={error} retry={reload} />
+
+  const pendingList = users.filter((u) => u.status === 'pending')
   const counts = {
-    all: data!.length,
-    pending: data!.filter((u) => u.status === 'pending').length,
-    active: data!.filter((u) => u.status === 'active').length,
-    rejected: data!.filter((u) => u.status === 'rejected').length,
-    suspended: data!.filter((u) => u.status === 'suspended').length,
+    all: users.length,
+    pending: pendingList.length,
+    active: users.filter((u) => u.status === 'active').length,
+    rejected: users.filter((u) => u.status === 'rejected').length,
+    suspended: users.filter((u) => u.status === 'suspended').length,
   }
-  const rows = filter === 'all' ? data! : data!.filter((u) => u.status === filter)
+  const rows = filter === 'all' ? users : users.filter((u) => u.status === filter)
+
   return (
-    <Panel title="Users" subtitle="Pending officials appear first. Verify identity with their organisation before approving." actions={<div className="flex flex-wrap items-center gap-1.5">
-      {(['all', 'pending', 'active', 'rejected', 'suspended'] as const).map((st) => (
-        <Button key={st} size="sm" variant={filter === st ? 'primary' : 'ghost'} onClick={() => setFilter(st)}>
-          {st} ({counts[st]})
-        </Button>
-      ))}
-      <Button size="sm" variant="primary" onClick={() => setNu({ email: '', display_name: '', role: 'investigator', team_id: teams[0]?.value || '' })}>Create user</Button>
-    </div>} bodyClass="p-0">
-      <div className="overflow-x-auto"><table className="w-full text-[12.5px]"><thead><tr className="border-b border-line">{['User', 'Role', 'Team', 'Status', '2FA', 'Last sign-in', 'Actions'].map((h) => <th key={h} className="label text-left px-3 py-2">{h}</th>)}</tr></thead>
-        <tbody>{rows.map((u) => {
-          const isProtected = !!u.protected || u.role === 'admin'
-          return (
-          <tr key={u.id} className="border-b border-line/50 align-top">
-            <td className="px-3 py-2"><div>{u.display_name} {u.is_demo && <Badge tone="amber">demo</Badge>} {isProtected && <Badge tone="cyan">highest</Badge>}</div><div className="mono text-faint text-[11px]">{u.email}</div>{u.requested_note && <div className="text-2xs text-muted mt-0.5">{u.requested_note}</div>}</td>
-            <td className="px-3 py-2">{isProtected ? <Badge tone="cyan">admin</Badge> : <Select className="w-32" value={u.role} onChange={(v) => act(() => api.patch(`/admin/users/${u.id}`, { role: v }), 'Role updated')} options={['citizen', 'analyst', 'investigator', 'supervisor', 'auditor'].map((r) => ({ value: r, label: r }))} />}</td>
-            <td className="px-3 py-2">{u.role !== 'citizen' && !isProtected && <Select className="w-44" value={u.team_id || ''} onChange={(v) => act(() => api.patch(`/admin/users/${u.id}`, v ? { team_id: v } : { clear_team: true }), 'Team updated')} options={[{ value: '', label: '— none —' }, ...teams]} />}</td>
-            <td className="px-3 py-2"><StatusBadge status={u.status === 'active' ? 'resolved' : u.status === 'pending' ? 'open' : 'rejected'} /> <span className="text-2xs">{u.status}{u.locked ? ' · locked' : ''}</span></td>
-            <td className="px-3 py-2">{u.role === 'citizen' ? '—' : u.mfa_enabled ? <Badge tone="green">on</Badge> : <Badge tone={u.is_demo ? 'gray' : 'amber'}>{u.is_demo ? 'demo-exempt' : 'not enrolled'}</Badge>}</td>
-            <td className="px-3 py-2 mono text-faint">{when(u.last_login)}</td>
-            <td className="px-3 py-2">{isProtected ? <span className="text-2xs text-faint">Protected</span> : <div className="flex flex-wrap gap-1">
-              {u.status !== 'active' && <Button size="sm" variant="primary" onClick={() => act(() => api.patch(`/admin/users/${u.id}`, { status: 'active' }), 'Approved')}>Approve</Button>}
-              {u.status === 'pending' && <Button size="sm" variant="danger" onClick={() => { setRejecting({ id: u.id, email: u.email, name: u.display_name }); setRejectReason('') }}>Reject</Button>}
-              {u.status === 'active' && <Button size="sm" variant="danger" onClick={() => act(() => api.patch(`/admin/users/${u.id}`, { status: 'suspended' }), 'Suspended — sessions revoked')}>Suspend</Button>}
-              {u.status === 'rejected' && <Button size="sm" variant="ghost" onClick={() => act(() => api.del(`/admin/users/${u.id}`), 'User removed')}>Delete</Button>}
-              {u.role !== 'citizen' && u.status === 'active' && <Button size="sm" onClick={() => act(() => api.post(`/admin/users/${u.id}/reset-mfa`), '2FA reset — user re-enrols at next sign-in')}>Reset 2FA</Button>}
-              {u.status === 'active' && <Button size="sm" variant="ghost" onClick={async () => { const r = await act(() => api.post(`/admin/users/${u.id}/reset-password`), 'Password reset'); if (r) setSecret({ who: u.email, pw: r.temporary_password }) }}>Reset password</Button>}
-            </div>}</td>
-          </tr>
-        )})}</tbody></table></div>
-      <Modal open={!!rejecting} onClose={() => setRejecting(null)} title="Reject investigator request">
-        {rejecting && <div className="space-y-3">
-          <p className="text-[13px] text-muted">Reject access request for <strong>{rejecting.name}</strong> ({rejecting.email})?</p>
-          <Field label="Reason (optional)"><input className="input" placeholder="e.g. Could not verify organisation ID" value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} /></Field>
-          <div className="flex justify-end gap-2">
-            <Button variant="ghost" onClick={() => setRejecting(null)}>Cancel</Button>
-            <Button variant="danger" onClick={async () => { const target = rejecting; setRejecting(null); await act(() => api.patch(`/admin/users/${target.id}`, { status: 'rejected', ...(rejectReason.trim() ? { reason: rejectReason.trim() } : {}) }), 'Request rejected') }}>Reject request</Button>
+    <div className="space-y-4">
+      {pendingList.length > 0 && (
+        <Panel title={`Pending investigator requests (${pendingList.length})`} subtitle="Verify identity with the applicant's organisation before approving." tone="warn">
+          <div className="grid md:grid-cols-2 gap-3">
+            {pendingList.map((u) => (
+              <div key={u.id} className="panel-raised p-3.5 flex flex-col gap-2.5 border border-amber/30 rounded">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="font-medium text-[13.5px]">{u.display_name}</div>
+                    <div className="mono text-[11.5px] text-faint">{u.email}</div>
+                  </div>
+                  <Badge tone="amber">{u.role}</Badge>
+                </div>
+                {u.requested_note && <div className="text-[12px] text-muted bg-surface/60 border border-line/60 rounded px-2.5 py-1.5">{u.requested_note}</div>}
+                <div className="grid grid-cols-2 gap-2">
+                  <Select value={u.role} disabled={busyId === u.id} onChange={(v) => act(u.id, () => api.patch(`/admin/users/${u.id}`, { role: v }), 'Role updated', (prev) => prev.map((x) => (x.id === u.id ? { ...x, role: v } : x)))} options={['analyst', 'investigator', 'supervisor', 'auditor'].map((r) => ({ value: r, label: r }))} />
+                  <Select value={u.team_id || ''} disabled={busyId === u.id} onChange={(v) => act(u.id, () => api.patch(`/admin/users/${u.id}`, v ? { team_id: v } : { clear_team: true }), 'Team updated', (prev) => prev.map((x) => (x.id === u.id ? { ...x, team_id: v || null } : x)))} options={[{ value: '', label: '— assign team —' }, ...teams]} />
+                </div>
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <Button size="sm" variant="danger" busy={busyId === u.id} onClick={() => { setRejecting({ id: u.id, email: u.email, name: u.display_name }); setRejectReason('') }}>Reject</Button>
+                  <Button size="sm" variant="primary" busy={busyId === u.id} onClick={() => act(u.id, () => api.patch(`/admin/users/${u.id}`, { status: 'active' }), `Approved ${u.display_name}`, (prev) => prev.map((x) => (x.id === u.id ? { ...x, status: 'active' } : x)))}>Approve</Button>
+                </div>
+              </div>
+            ))}
           </div>
-        </div>}
-      </Modal>
-      <Modal open={!!secret} onClose={() => setSecret(null)} title="Temporary password (shown once)">
-        <p className="text-[13px] text-muted">For {secret?.who}. Share it through a secure channel; the user should change it after signing in.</p>
-        <div className="mono text-[15px] bg-surface border border-cyan/40 rounded p-3 mt-3 select-all">{secret?.pw}</div>
-      </Modal>
-      <Modal open={!!nu} onClose={() => setNu(null)} title="Create user">
-        {nu && <div className="space-y-3">
-          <Field label="Name"><input className="input" value={nu.display_name} onChange={(e) => setNu({ ...nu, display_name: e.target.value })} /></Field>
-          <Field label="Email"><input className="input" value={nu.email} onChange={(e) => setNu({ ...nu, email: e.target.value })} /></Field>
-          <div className="grid grid-cols-2 gap-3"><Field label="Role"><Select value={nu.role} onChange={(v) => setNu({ ...nu, role: v })} options={['analyst', 'investigator', 'supervisor', 'auditor'].map((r) => ({ value: r, label: r }))} /></Field>
-            <Field label="Team"><Select value={nu.team_id} onChange={(v) => setNu({ ...nu, team_id: v })} options={[{ value: '', label: '— none —' }, ...teams]} /></Field></div>
-          <Button variant="primary" onClick={async () => { const r = await act(() => api.post('/admin/users', { ...nu, team_id: nu.team_id || null }), 'User created'); if (r) { setNu(null); setSecret({ who: r.user.email, pw: r.temporary_password }) } }}>Create</Button>
-        </div>}
-      </Modal>
-    </Panel>
+        </Panel>
+      )}
+
+      <Panel title="All users" subtitle="Administrator accounts are protected as the highest role and cannot be edited or suspended." actions={<div className="flex flex-wrap items-center gap-1.5">
+        {(['all', 'pending', 'active', 'rejected', 'suspended'] as const).map((st) => (
+          <Button key={st} size="sm" variant={filter === st ? 'primary' : 'ghost'} onClick={() => setFilter(st)}>
+            {st} ({counts[st]})
+          </Button>
+        ))}
+        <Button size="sm" variant="primary" onClick={() => setNu({ email: '', display_name: '', role: 'investigator', team_id: teams[0]?.value || '' })}>Create user</Button>
+      </div>} bodyClass="p-0">
+        <div className="overflow-x-auto"><table className="w-full text-[12.5px]"><thead><tr className="border-b border-line">{['User', 'Role', 'Team', 'Status', '2FA', 'Last sign-in', 'Actions'].map((h) => <th key={h} className="label text-left px-3 py-2 whitespace-nowrap">{h}</th>)}</tr></thead>
+          <tbody>{rows.map((u) => {
+            const isProtected = !!u.protected || u.role === 'admin'
+            return (
+            <tr key={u.id} className="border-b border-line/50 align-middle">
+              <td className="px-3 py-2.5"><div>{u.display_name} {u.is_demo && <Badge tone="amber">demo</Badge>} {isProtected && <Badge tone="cyan">highest</Badge>}</div><div className="mono text-faint text-[11px]">{u.email}</div>{u.requested_note && <div className="text-2xs text-muted mt-0.5 max-w-[260px] truncate" title={u.requested_note}>{u.requested_note}</div>}</td>
+              <td className="px-3 py-2.5">{isProtected ? <Badge tone="cyan">admin</Badge> : <Select className="w-32" value={u.role} disabled={busyId === u.id} onChange={(v) => act(u.id, () => api.patch(`/admin/users/${u.id}`, { role: v }), 'Role updated', (prev) => prev.map((x) => (x.id === u.id ? { ...x, role: v } : x)))} options={['citizen', 'analyst', 'investigator', 'supervisor', 'auditor'].map((r) => ({ value: r, label: r }))} />}</td>
+              <td className="px-3 py-2.5">{u.role !== 'citizen' && !isProtected && <Select className="w-44" value={u.team_id || ''} disabled={busyId === u.id} onChange={(v) => act(u.id, () => api.patch(`/admin/users/${u.id}`, v ? { team_id: v } : { clear_team: true }), 'Team updated', (prev) => prev.map((x) => (x.id === u.id ? { ...x, team_id: v || null } : x)))} options={[{ value: '', label: '— none —' }, ...teams]} />}</td>
+              <td className="px-3 py-2.5 whitespace-nowrap"><StatusBadge status={u.status === 'active' ? 'resolved' : u.status === 'pending' ? 'open' : 'rejected'} /> <span className="text-2xs">{u.status}{u.locked ? ' · locked' : ''}</span></td>
+              <td className="px-3 py-2.5 whitespace-nowrap">{u.role === 'citizen' ? '—' : u.mfa_enabled ? <Badge tone="green">on</Badge> : <Badge tone={u.is_demo ? 'gray' : 'amber'}>{u.is_demo ? 'demo-exempt' : 'not enrolled'}</Badge>}</td>
+              <td className="px-3 py-2.5 mono text-faint whitespace-nowrap">{when(u.last_login)}</td>
+              <td className="px-3 py-2.5 whitespace-nowrap">{isProtected ? <span className="text-2xs text-faint">Protected</span> : <div className="flex items-center gap-1.5">
+                {u.status !== 'active' && <Button size="sm" variant="primary" busy={busyId === u.id} onClick={() => act(u.id, () => api.patch(`/admin/users/${u.id}`, { status: 'active' }), 'Approved', (prev) => prev.map((x) => (x.id === u.id ? { ...x, status: 'active' } : x)))}>Approve</Button>}
+                {u.status === 'pending' && <Button size="sm" variant="danger" busy={busyId === u.id} onClick={() => { setRejecting({ id: u.id, email: u.email, name: u.display_name }); setRejectReason('') }}>Reject</Button>}
+                {u.status === 'active' && <Button size="sm" variant="danger" busy={busyId === u.id} onClick={() => act(u.id, () => api.patch(`/admin/users/${u.id}`, { status: 'suspended' }), 'Suspended — sessions revoked', (prev) => prev.map((x) => (x.id === u.id ? { ...x, status: 'suspended' } : x)))}>Suspend</Button>}
+                {u.status !== 'active' && <Button size="sm" variant="ghost" busy={busyId === u.id} onClick={() => act(u.id, () => api.del(`/admin/users/${u.id}`), 'User removed', (prev) => prev.filter((x) => x.id !== u.id))}>Delete</Button>}
+                {u.role !== 'citizen' && u.status === 'active' && <Button size="sm" busy={busyId === u.id} onClick={() => act(u.id, () => api.post(`/admin/users/${u.id}/reset-mfa`), '2FA reset — user re-enrols at next sign-in')}>Reset 2FA</Button>}
+                {u.status === 'active' && <Button size="sm" variant="ghost" busy={busyId === u.id} onClick={() => act(u.id, () => api.post(`/admin/users/${u.id}/reset-password`), `Reset code sent to ${u.email}`)}>Reset password</Button>}
+              </div>}</td>
+            </tr>
+          )})}</tbody></table></div>
+        <Modal open={!!rejecting} onClose={() => setRejecting(null)} title="Reject investigator request">
+          {rejecting && <div className="space-y-3">
+            <p className="text-[13px] text-muted">Reject access request for <strong>{rejecting.name}</strong> ({rejecting.email})?</p>
+            <Field label="Reason (optional)"><input className="input" placeholder="e.g. Could not verify organisation ID" value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} /></Field>
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setRejecting(null)}>Cancel</Button>
+              <Button variant="danger" onClick={async () => { const target = rejecting; setRejecting(null); await act(target.id, () => api.patch(`/admin/users/${target.id}`, { status: 'rejected', ...(rejectReason.trim() ? { reason: rejectReason.trim() } : {}) }), 'Request rejected', (prev) => prev.map((x) => (x.id === target.id ? { ...x, status: 'rejected' } : x))) }}>Reject request</Button>
+            </div>
+          </div>}
+        </Modal>
+        <Modal open={!!nu} onClose={() => setNu(null)} title="Create user">
+          {nu && <div className="space-y-3">
+            <Field label="Name"><input className="input" value={nu.display_name} onChange={(e) => setNu({ ...nu, display_name: e.target.value })} /></Field>
+            <Field label="Email"><input className="input" value={nu.email} onChange={(e) => setNu({ ...nu, email: e.target.value })} /></Field>
+            <div className="grid grid-cols-2 gap-3"><Field label="Role"><Select value={nu.role} onChange={(v) => setNu({ ...nu, role: v })} options={['analyst', 'investigator', 'supervisor', 'auditor'].map((r) => ({ value: r, label: r }))} /></Field>
+              <Field label="Team"><Select value={nu.team_id} onChange={(v) => setNu({ ...nu, team_id: v })} options={[{ value: '', label: '— none —' }, ...teams]} /></Field></div>
+            <Button variant="primary" busy={busyId === 'new'} onClick={async () => { const r = await act('new', () => api.post('/admin/users', { ...nu, team_id: nu.team_id || null }), 'User created'); if (r) setNu(null) }}>Create</Button>
+          </div>}
+        </Modal>
+      </Panel>
+    </div>
   )
 }
 
