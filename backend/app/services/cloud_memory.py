@@ -221,12 +221,23 @@ def sync_state(db: Session, *, force: bool = True) -> None:
             for item in latest_items:
                 if _user_etags.get(item.pathname) == item.etag:
                     continue
-                rec = _fetch_json(item)
+                try:
+                    rec = _fetch_json(item)
+                except Exception as exc:
+                    # A concurrent write/delete can prune this version between query_blobs and get_blob.
+                    log.debug("Skipping stale/missing user blob %s: %s", item.pathname, exc)
+                    continue
                 _known_urls[f"state/users/{rec.get('id')}"] = item.url
                 email = (rec.get("email") or "").strip().lower()
                 if not email or (config.PRIMARY_ADMIN_EMAIL and email == config.PRIMARY_ADMIN_EMAIL) or (rec.get("is_demo") and not config.DEMO_ACCOUNTS):
                     _user_etags[item.pathname] = item.etag
                     continue
+                org_id = rec.get("org_id")
+                if org_id and db.get(M.Organisation, org_id) is None:
+                    org_id = None
+                team_id = rec.get("team_id")
+                if team_id and db.get(M.Team, team_id) is None:
+                    team_id = None
                 u = db.get(M.User, rec["id"]) or db.scalar(select(M.User).where(M.User.email == email))
                 if u is None:
                     u = M.User(
@@ -238,8 +249,8 @@ def sync_state(db: Session, *, force: bool = True) -> None:
                         is_demo=bool(rec.get("is_demo", False)),
                         password_hash=rec.get("password_hash", ""),
                         status=rec.get("status", "pending"),
-                        team_id=rec.get("team_id"),
-                        org_id=rec.get("org_id"),
+                        team_id=team_id,
+                        org_id=org_id,
                         mfa_secret=rec.get("mfa_secret", ""),
                         mfa_enabled=bool(rec.get("mfa_enabled", False)),
                         requested_note=rec.get("requested_note", ""),
@@ -253,8 +264,8 @@ def sync_state(db: Session, *, force: bool = True) -> None:
                     u.status = rec.get("status", u.status)
                     if rec.get("password_hash"):
                         u.password_hash = rec["password_hash"]
-                    u.team_id = rec.get("team_id")
-                    u.org_id = rec.get("org_id")
+                    u.team_id = team_id
+                    u.org_id = org_id
                     u.mfa_secret = rec.get("mfa_secret", "")
                     u.mfa_enabled = bool(rec.get("mfa_enabled", False))
                     u.requested_note = rec.get("requested_note", "")
